@@ -8,6 +8,19 @@ namespace LiveCaptionsTranslator.models
         private readonly object sync = new();
         private readonly Dictionary<string, CacheEntry> entries = new(StringComparer.Ordinal);
         private readonly LinkedList<string> order = new();
+        private readonly int capacity;
+        private readonly TimeSpan entryLifetime;
+        private readonly Func<DateTimeOffset> clock;
+
+        public TranslationCache(
+            int capacity = Capacity,
+            TimeSpan? entryLifetime = null,
+            Func<DateTimeOffset>? clock = null)
+        {
+            this.capacity = Math.Max(1, capacity);
+            this.entryLifetime = entryLifetime ?? EntryLifetime;
+            this.clock = clock ?? (() => DateTimeOffset.UtcNow);
+        }
 
         public bool TryGet(string key, out string value)
         {
@@ -19,7 +32,7 @@ namespace LiveCaptionsTranslator.models
                     return false;
                 }
 
-                if (DateTimeOffset.UtcNow - entry.CreatedAt > EntryLifetime)
+                if (clock() - entry.CreatedAt > entryLifetime)
                 {
                     Remove(key, entry);
                     value = string.Empty;
@@ -35,20 +48,24 @@ namespace LiveCaptionsTranslator.models
 
         public void Set(string key, string value)
         {
+            if (string.IsNullOrWhiteSpace(value))
+                return;
+
             lock (sync)
             {
+                var now = clock();
                 if (entries.TryGetValue(key, out var existing))
                 {
                     existing.Value = value;
-                    existing.CreatedAt = DateTimeOffset.UtcNow;
+                    existing.CreatedAt = now;
                     order.Remove(existing.Node);
                     order.AddFirst(existing.Node);
                     return;
                 }
 
                 var node = order.AddFirst(key);
-                entries[key] = new CacheEntry(value, DateTimeOffset.UtcNow, node);
-                while (entries.Count > Capacity)
+                entries[key] = new CacheEntry(value, now, node);
+                while (entries.Count > capacity)
                 {
                     var last = order.Last;
                     if (last == null)
