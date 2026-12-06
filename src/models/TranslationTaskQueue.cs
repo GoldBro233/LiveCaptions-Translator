@@ -39,6 +39,7 @@ namespace LiveCaptionsTranslator.models
             SharedTranslation? sharedToStart = null;
             string? cachedText = null;
             string? existingStreamText = null;
+            long existingStreamLatency = 0;
 
             lock (sync)
             {
@@ -58,7 +59,11 @@ namespace LiveCaptionsTranslator.models
                     shared.Subscribers.Add(work);
                     work.Shared = shared;
                     if (shared.Text.Length > 0)
+                    {
                         existingStreamText = shared.Text.ToString();
+                        existingStreamLatency = shared.FirstTokenElapsedMilliseconds ??
+                            Math.Max(1, shared.Stopwatch.ElapsedMilliseconds);
+                    }
                 }
                 else
                 {
@@ -77,7 +82,7 @@ namespace LiveCaptionsTranslator.models
             }
 
             if (existingStreamText != null)
-                Publish(work, TranslationUpdateKind.Text, existingStreamText, null, 0);
+                Publish(work, TranslationUpdateKind.Text, existingStreamText, null, existingStreamLatency);
 
             if (sharedToStart != null)
                 _ = RunSharedAsync(sharedToStart);
@@ -136,7 +141,7 @@ namespace LiveCaptionsTranslator.models
         private async Task RunSharedAsync(SharedTranslation shared)
         {
             bool entered = false;
-            var stopwatch = Stopwatch.StartNew();
+            var stopwatch = shared.Stopwatch;
             try
             {
                 await activeRequests.WaitAsync(shared.Token);
@@ -353,6 +358,7 @@ namespace LiveCaptionsTranslator.models
             public CancellationToken Token => cancellation.Token;
             public List<TranslationWork> Subscribers { get; } = new();
             public StringBuilder Text { get; } = new();
+            public Stopwatch Stopwatch { get; } = Stopwatch.StartNew();
             public long? FirstTokenElapsedMilliseconds { get; set; }
             public bool IsDisposed { get; private set; }
 

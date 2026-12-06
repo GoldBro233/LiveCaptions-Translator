@@ -262,6 +262,7 @@ namespace LiveCaptionsTranslator
                         update.Request,
                         update.Text,
                         IsProvisional: true,
+                        IsStreamingDelta: true,
                         IsError: false,
                         ElapsedMilliseconds: update.ElapsedMilliseconds));
                 }
@@ -279,6 +280,7 @@ namespace LiveCaptionsTranslator
                         update.Request,
                         update.Text,
                         IsProvisional: isStillProvisional,
+                        IsStreamingDelta: false,
                         IsError: false,
                         ElapsedMilliseconds: update.ElapsedMilliseconds));
                 }
@@ -315,6 +317,7 @@ namespace LiveCaptionsTranslator
                         update.Request,
                         $"{prefix} {message}",
                         IsProvisional: false,
+                        IsStreamingDelta: false,
                         IsError: true,
                         ElapsedMilliseconds: update.ElapsedMilliseconds));
                 }
@@ -530,34 +533,37 @@ namespace LiveCaptionsTranslator
             if (string.IsNullOrWhiteSpace(display.Text))
                 return;
 
-            long effectiveLatencyMs;
-            lock (uiDisplayLock)
-            {
-                // Avoid collapsing already-displayed text back to a tiny 1-2 char streaming prefix
-                // when a newer revision of the same sentence begins streaming.
-                if (display.IsProvisional &&
-                    !display.IsError &&
-                    lastRenderedSentenceId == display.Request.SentenceId &&
-                    display.Request.Revision > lastRenderedRevision &&
-                    lastRenderedText.Length > 0 &&
-                    display.Text.Length < Math.Max(1, lastRenderedText.Length - 2))
-                {
-                    return;
-                }
-
-                effectiveLatencyMs = display.ElapsedMilliseconds > 0
-                    ? display.ElapsedMilliseconds
-                    : (lastRenderedSentenceId == display.Request.SentenceId ? lastRenderedLatencyMs : 0);
-
-                lastRenderedSentenceId = display.Request.SentenceId;
-                lastRenderedRevision = display.Request.Revision;
-                lastRenderedText = display.Text;
-                if (effectiveLatencyMs > 0)
-                    lastRenderedLatencyMs = effectiveLatencyMs;
-            }
-
             await RunOnUiAsync(() =>
             {
+                if (!scheduler.CanDisplayUpdate(display.Request, markAsDisplayed: false))
+                    return;
+
+                long effectiveLatencyMs;
+                lock (uiDisplayLock)
+                {
+                    // Avoid collapsing already-displayed text back to a tiny 1-2 char streaming prefix
+                    // when a newer revision of the same sentence begins streaming.
+                    if (display.IsStreamingDelta &&
+                        !display.IsError &&
+                        lastRenderedSentenceId == display.Request.SentenceId &&
+                        display.Request.Revision > lastRenderedRevision &&
+                        lastRenderedText.Length > 0 &&
+                        display.Text.Length < Math.Max(1, lastRenderedText.Length - 2))
+                    {
+                        return;
+                    }
+
+                    effectiveLatencyMs = display.ElapsedMilliseconds > 0
+                        ? display.ElapsedMilliseconds
+                        : (lastRenderedSentenceId == display.Request.SentenceId ? lastRenderedLatencyMs : 0);
+
+                    lastRenderedSentenceId = display.Request.SentenceId;
+                    lastRenderedRevision = display.Request.Revision;
+                    lastRenderedText = display.Text;
+                    if (effectiveLatencyMs > 0)
+                        lastRenderedLatencyMs = effectiveLatencyMs;
+                }
+
                 if (!scheduler.CanDisplayUpdate(display.Request, markAsDisplayed: true))
                     return;
 
@@ -572,24 +578,25 @@ namespace LiveCaptionsTranslator
                     return;
                 }
 
-                string noticePrefix = BuildNoticePrefix(effectiveLatencyMs);
+                string noticePrefix = FormatNoticePrefix(Setting.MainWindow.LatencyShow, effectiveLatencyMs);
+                string shortened = TextUtil.ShortenDisplaySentence(display.Text, TextUtil.VERYLONG_THRESHOLD);
                 string displayText = noticePrefix.Length > 0
-                    ? $"{noticePrefix} {display.Text}"
-                    : display.Text;
+                    ? $"{noticePrefix} {shortened}"
+                    : shortened;
 
                 Caption.TranslatedCaption = display.Text;
-                Caption.DisplayTranslatedCaption = TextUtil.ShortenDisplaySentence(
-                    displayText, TextUtil.VERYLONG_THRESHOLD);
+                Caption.DisplayTranslatedCaption = displayText;
                 Caption.OverlayNoticePrefix = noticePrefix;
                 Caption.OverlayCurrentTranslation = display.Text;
             });
         }
 
-        private static string BuildNoticePrefix(long latencyMilliseconds)
+        internal static string FormatNoticePrefix(bool latencyShow, long latencyMilliseconds)
         {
-            return Setting.MainWindow.LatencyShow && latencyMilliseconds > 0
-                ? $"[{latencyMilliseconds}ms]"
-                : string.Empty;
+            if (!latencyShow)
+                return string.Empty;
+            long clamped = Math.Max(0, latencyMilliseconds);
+            return $"[{clamped}ms]";
         }
 
         private static string StripPrefix(string message, string prefix)
@@ -661,6 +668,7 @@ namespace LiveCaptionsTranslator
             TranslationRequest Request,
             string Text,
             bool IsProvisional,
+            bool IsStreamingDelta,
             bool IsError,
             long ElapsedMilliseconds);
     }
