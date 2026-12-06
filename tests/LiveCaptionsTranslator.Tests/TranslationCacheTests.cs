@@ -17,4 +17,30 @@ public sealed class TranslationCacheTests
         Assert.True(cache.TryGet($"key-{TranslationCache.Capacity}", out var newest));
         Assert.Equal($"value-{TranslationCache.Capacity}", newest);
     }
+
+    [Fact]
+    public void ExpiresEntriesAfterLifetimeUsingControlledClock()
+    {
+        var now = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var cache = new TranslationCache(
+            capacity: 8,
+            entryLifetime: TimeSpan.FromSeconds(30),
+            clock: () => now);
+
+        cache.Set("greeting", "你好");
+        Assert.True(cache.TryGet("greeting", out var hit));
+        Assert.Equal("你好", hit);
+
+        now = now.AddSeconds(31);
+        Assert.False(cache.TryGet("greeting", out _));
+    }
+
+    [Fact]
+    public void IgnoresWhitespaceValues()
+    {
+        var cache = new TranslationCache();
+        cache.Set("blank", "   ");
+
+        Assert.False(cache.TryGet("blank", out _));
+    }
 }

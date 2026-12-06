@@ -8,7 +8,10 @@ on:
       - "v*"
     paths:
       - "src/**"
+      - "tests/**"
       - "Properties/**"
+      - "LiveCaptionsTranslator.csproj"
+      - "LiveCaptionsTranslator.sln"
       - ".github/workflows/**"
   pull_request:
   workflow_dispatch:
