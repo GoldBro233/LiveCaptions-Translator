@@ -1,3 +1,4 @@
+using System.Globalization;
 using System.IO;
 using System.Net.Http;
 using System.Net.Http.Headers;
@@ -16,35 +17,24 @@ namespace LiveCaptionsTranslator.apis
         public static readonly Dictionary<string, Func<TranslationRequest, CancellationToken, IAsyncEnumerable<TranslationUpdate>>>
             TRANSLATE_FUNCTIONS = new()
         {
-            { "Google", Google },
-            { "Google2", Google2 },
-            { "Ollama", Ollama },
-            { "OpenAI", OpenAI },
-            { "LMStudio", LMStudio },
-            { "DeepL", DeepL },
-            { "OpenRouter", OpenRouter },
-            { "Youdao", Youdao },
-            { "MTranServer", MTranServer },
-            { "Baidu", Baidu },
-            { "LibreTranslate", LibreTranslate },
+            ["Google"] = Single(SendGoogleAsync),
+            ["Google2"] = Single(SendGoogle2Async),
+            ["Ollama"] = Single(SendOllamaAsync),
+            ["OpenAI"] = OpenAI,
+            ["LMStudio"] = Single(SendLMStudioAsync),
+            ["DeepL"] = Single(SendDeepLAsync),
+            ["OpenRouter"] = Single(SendOpenRouterAsync),
+            ["Youdao"] = Single(SendYoudaoAsync),
+            ["MTranServer"] = Single(SendMTranServerAsync),
+            ["Baidu"] = Single(SendBaiduAsync),
+            ["LibreTranslate"] = Single(SendLibreTranslateAsync),
         };
 
-        public static readonly List<string> LLM_BASED_APIS = new()
-        {
-            "Ollama", "OpenAI", "OpenRouter", "LMStudio"
-        };
+        public static readonly List<string> NO_CONFIG_APIS = ["Google", "Google2"];
 
-        public static readonly List<string> NO_CONFIG_APIS = new()
-        {
-            "Google", "Google2"
-        };
-
-        private const int ResponseHeaderTimeoutSeconds = 15;
-        private const int StreamReadTimeoutSeconds = 30;
-        private static readonly HttpClient client = new()
-        {
-            Timeout = Timeout.InfiniteTimeSpan
-        };
+        private const int HeaderTimeoutSeconds = 15;
+        private const int ReadTimeoutSeconds = 30;
+        private static readonly HttpClient client = new() { Timeout = Timeout.InfiniteTimeSpan };
 
         public static async IAsyncEnumerable<TranslationUpdate> TranslateAsync(
             TranslationRequest request,
@@ -52,12 +42,9 @@ namespace LiveCaptionsTranslator.apis
         {
             if (!TRANSLATE_FUNCTIONS.TryGetValue(request.Settings.ApiName, out var function))
             {
-                yield return new TranslationUpdate(
-                    TranslationUpdateKind.Failed,
-                    Error: $"Unsupported translation API: {request.Settings.ApiName}");
+                yield return Failed($"Unsupported translation API: {request.Settings.ApiName}");
                 yield break;
             }
-
             await foreach (var update in function(request, token).WithCancellation(token))
                 yield return update;
         }
@@ -65,102 +52,70 @@ namespace LiveCaptionsTranslator.apis
         public static string NormalizeOpenAIBaseUrl(string url)
         {
             string baseUrl = TextUtil.NormalizeUrl(url);
-            if (baseUrl.EndsWith("/chat/completions", StringComparison.OrdinalIgnoreCase))
-                return baseUrl[..^"/chat/completions".Length];
-            if (baseUrl.EndsWith("/responses", StringComparison.OrdinalIgnoreCase))
-                return baseUrl[..^"/responses".Length];
+            foreach (string suffix in new[] { "/chat/completions", "/responses" })
+            {
+                if (baseUrl.EndsWith(suffix, StringComparison.OrdinalIgnoreCase))
+                    return baseUrl[..^suffix.Length];
+            }
             return baseUrl;
         }
 
         public static string ResolveOpenAIEndpoint(TranslationSettingsSnapshot settings)
         {
             string baseUrl = NormalizeOpenAIBaseUrl(settings.ApiUrl);
-            if (baseUrl.Length == 0)
-                return baseUrl;
-
-            string protocolSuffix = settings.Protocol == OpenAIProtocol.Responses
-                ? "/responses"
-                : "/chat/completions";
-            return baseUrl + protocolSuffix;
+            return baseUrl.Length == 0
+                ? baseUrl
+                : baseUrl + (settings.Protocol == OpenAIProtocol.Responses ? "/responses" : "/chat/completions");
         }
+
+        private static Func<TranslationRequest, CancellationToken, IAsyncEnumerable<TranslationUpdate>> Single(
+            Func<TranslationRequest, CancellationToken, Task<TranslationUpdate>> operation) =>
+            (request, token) => SingleResultAsync(ct => operation(request, ct), token);
 
         private static async IAsyncEnumerable<TranslationUpdate> SingleResultAsync(
             Func<CancellationToken, Task<TranslationUpdate>> operation,
             [EnumeratorCancellation] CancellationToken token = default)
         {
             TranslationUpdate result;
-            try
-            {
-                result = await operation(token);
-            }
-            catch (OperationCanceledException) when (token.IsCancellationRequested)
-            {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                result = new TranslationUpdate(TranslationUpdateKind.Failed, Error: ex.Message);
-            }
+            try { result = await operation(token); }
+            catch (OperationCanceledException) when (token.IsCancellationRequested) { throw; }
+            catch (Exception ex) { result = Failed(ex.Message); }
 
-            if (result.Kind == TranslationUpdateKind.Completed)
+            if (result.Kind != TranslationUpdateKind.Completed)
             {
-                if (string.IsNullOrWhiteSpace(result.Text))
-                {
-                    yield return new TranslationUpdate(
-                        TranslationUpdateKind.Incomplete,
-                        Error: "Translation response contained no text.");
-                    yield break;
-                }
-
-                yield return new TranslationUpdate(TranslationUpdateKind.Text, result.Text);
-                yield return new TranslationUpdate(TranslationUpdateKind.Completed);
+                yield return result;
                 yield break;
             }
-
-            yield return result;
+            if (string.IsNullOrWhiteSpace(result.Text))
+            {
+                yield return Incomplete("Translation response contained no text.");
+                yield break;
+            }
+            yield return new TranslationUpdate(TranslationUpdateKind.Text, result.Text);
+            yield return new TranslationUpdate(TranslationUpdateKind.Completed);
         }
 
         private static async IAsyncEnumerable<TranslationUpdate> OpenAI(
             TranslationRequest request,
             [EnumeratorCancellation] CancellationToken token = default)
         {
-            if (request.Settings.Protocol == OpenAIProtocol.Responses)
-            {
-                await foreach (var update in OpenAIResponses(request, token).WithCancellation(token))
-                    yield return update;
-                yield break;
-            }
+            bool isResponses = request.Settings.Protocol == OpenAIProtocol.Responses;
+            object body = isResponses
+                ? new { model = request.Settings.ModelName, instructions = FormatPrompt(request), input = BuildResponsesInput(request), temperature = request.Settings.Temperature, stream = request.Settings.Stream, store = false }
+                : new { model = request.Settings.ModelName, messages = BuildMessages(request), temperature = request.Settings.Temperature, stream = request.Settings.Stream };
 
-            await foreach (var update in OpenAIChatCompletions(request, token).WithCancellation(token))
-                yield return update;
-        }
-
-        private static async IAsyncEnumerable<TranslationUpdate> OpenAIChatCompletions(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
-        {
-            var body = new ChatCompletionsRequestData(
-                request.Settings.ModelName,
-                BuildMessages(request),
-                request.Settings.Temperature)
-            {
-                stream = request.Settings.Stream
-            };
-
+            string endpoint = ResolveOpenAIEndpoint(request.Settings);
             if (!request.Settings.Stream)
             {
                 await foreach (var update in SingleResultAsync(
-                    cancellationToken => SendOpenAIChatCompletionsAsync(request, body, cancellationToken), token)
+                    ct => SendJsonAndParseAsync(endpoint, body, request.Settings.ApiKey,
+                        isResponses ? ParseOpenAIResponsesBody : ParseOpenAIChatCompletionsBody, ct), token)
                     .WithCancellation(token))
                     yield return update;
                 yield break;
             }
 
-            using var response = await SendJsonAsync(
-                ResolveOpenAIEndpoint(request.Settings),
-                body,
-                request.Settings.ApiKey,
-                token);
+            using var response = await SendJsonAsync(endpoint, body, request.Settings.ApiKey, token);
             if (!response.IsSuccessStatusCode)
             {
                 yield return await CreateHttpErrorAsync(response, token);
@@ -168,58 +123,31 @@ namespace LiveCaptionsTranslator.apis
             }
 
             await using var stream = await response.Content.ReadAsStreamAsync(token);
-            await foreach (var update in ParseOpenAIChatCompletionsStreamAsync(stream, token).WithCancellation(token))
+            var parser = isResponses ? ParseOpenAIResponsesStreamAsync(stream, token) : ParseOpenAIChatCompletionsStreamAsync(stream, token);
+            await foreach (var update in parser.WithCancellation(token))
                 yield return update;
-        }
-
-        private static async Task<TranslationUpdate> SendOpenAIChatCompletionsAsync(
-            TranslationRequest request,
-            ChatCompletionsRequestData body,
-            CancellationToken token)
-        {
-            using var response = await SendJsonAsync(
-                ResolveOpenAIEndpoint(request.Settings), body, request.Settings.ApiKey, token);
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
-
-            string responseBody = await ReadAsStringWithTimeoutAsync(response.Content, token);
-            return ParseOpenAIChatCompletionsBody(responseBody);
         }
 
         internal static TranslationUpdate ParseOpenAIChatCompletionsBody(string json)
         {
-            using var document = JsonDocument.Parse(json);
-            var root = document.RootElement;
-            if (TryGetNonNullProperty(root, "error", out var error))
-                return Failed($"OpenAI error: {FormatErrorElement(error)}");
-
-            if (!root.TryGetProperty("choices", out var choices) ||
-                choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0)
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (TryGetNonNull(root, "error", out var error))
+                return Failed($"OpenAI error: {FormatError(error)}");
+            if (!TryGetFirstArrayItem(root, "choices", out var choice))
                 return Failed("OpenAI response is missing choices.");
-
-            var choice = choices[0];
-            if (choice.TryGetProperty("finish_reason", out var finish) &&
-                finish.ValueKind == JsonValueKind.String)
-            {
-                string? finishReason = finish.GetString();
-                if (IsTruncatedFinishReason(finishReason))
-                    return Incomplete($"OpenAI Chat Completions output was truncated (finish_reason: {finishReason}).");
-            }
-
-            if (!choice.TryGetProperty("message", out var message) ||
-                !message.TryGetProperty("content", out var content) ||
-                content.ValueKind != JsonValueKind.String)
+            if (TryGetString(choice, "finish_reason", out var finish) && IsTruncated(finish))
+                return Incomplete($"OpenAI Chat Completions output was truncated (finish_reason: {finish}).");
+            if (!TryGetNonNull(choice, "message", out var msg) || !TryGetString(msg, "content", out var content))
                 return Failed("OpenAI response is missing text content.");
-
-            return Completed(RemoveModelThinking(content.GetString() ?? string.Empty));
+            return Completed(RemoveThinking(content));
         }
 
         internal static async IAsyncEnumerable<TranslationUpdate> ParseOpenAIChatCompletionsStreamAsync(
-            Stream stream,
-            [EnumeratorCancellation] CancellationToken token = default)
+            Stream stream, [EnumeratorCancellation] CancellationToken token = default)
         {
             bool completed = false;
-            var reasoningFilter = new ReasoningTextFilter();
+            var filter = new ReasoningTextFilter();
 
             await foreach (var item in ReadSseAsync(stream, token).WithCancellation(token))
             {
@@ -228,22 +156,21 @@ namespace LiveCaptionsTranslator.apis
                     completed = true;
                     continue;
                 }
-
                 if (!TryParseChatDelta(item.Data, out var delta, out var finishReason, out var error))
                 {
                     yield return Failed(error ?? "Invalid OpenAI Chat Completions stream event.");
                     yield break;
                 }
 
-                string visibleDelta = reasoningFilter.Append(delta);
-                if (visibleDelta.Length > 0)
-                    yield return new TranslationUpdate(TranslationUpdateKind.Text, visibleDelta);
+                string visible = filter.Append(delta);
+                if (visible.Length > 0)
+                    yield return new TranslationUpdate(TranslationUpdateKind.Text, visible);
 
                 if (finishReason != null)
                 {
-                    if (IsTruncatedFinishReason(finishReason))
+                    if (IsTruncated(finishReason))
                     {
-                        string tail = reasoningFilter.Flush();
+                        string tail = filter.Flush();
                         if (tail.Length > 0)
                             yield return new TranslationUpdate(TranslationUpdateKind.Text, tail);
                         yield return Incomplete($"OpenAI Chat Completions output was truncated (finish_reason: {finishReason}).");
@@ -253,564 +180,295 @@ namespace LiveCaptionsTranslator.apis
                 }
             }
 
-            string remainingText = reasoningFilter.Flush();
-            if (remainingText.Length > 0)
-                yield return new TranslationUpdate(TranslationUpdateKind.Text, remainingText);
+            string rest = filter.Flush();
+            if (rest.Length > 0)
+                yield return new TranslationUpdate(TranslationUpdateKind.Text, rest);
             yield return completed
                 ? new TranslationUpdate(TranslationUpdateKind.Completed)
                 : Incomplete("The OpenAI Chat Completions stream ended before completion.");
         }
 
-        private static async IAsyncEnumerable<TranslationUpdate> OpenAIResponses(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
-        {
-            var body = new
-            {
-                model = request.Settings.ModelName,
-                instructions = FormatPrompt(request),
-                input = BuildResponsesInput(request),
-                temperature = request.Settings.Temperature,
-                stream = request.Settings.Stream,
-                store = false
-            };
-
-            if (!request.Settings.Stream)
-            {
-                await foreach (var update in SingleResultAsync(
-                    cancellationToken => SendOpenAIResponsesAsync(request, body, cancellationToken), token)
-                    .WithCancellation(token))
-                    yield return update;
-                yield break;
-            }
-
-            using var response = await SendJsonAsync(
-                ResolveOpenAIEndpoint(request.Settings),
-                body,
-                request.Settings.ApiKey,
-                token);
-            if (!response.IsSuccessStatusCode)
-            {
-                yield return await CreateHttpErrorAsync(response, token);
-                yield break;
-            }
-
-            await using var stream = await response.Content.ReadAsStreamAsync(token);
-            await foreach (var update in ParseOpenAIResponsesStreamAsync(stream, token).WithCancellation(token))
-                yield return update;
-        }
-
-        private static async Task<TranslationUpdate> SendOpenAIResponsesAsync(
-            TranslationRequest request,
-            object body,
-            CancellationToken token)
-        {
-            using var response = await SendJsonAsync(
-                ResolveOpenAIEndpoint(request.Settings), body, request.Settings.ApiKey, token);
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
-
-            string responseBody = await ReadAsStringWithTimeoutAsync(response.Content, token);
-            return ParseOpenAIResponsesBody(responseBody);
-        }
-
         internal static TranslationUpdate ParseOpenAIResponsesBody(string json)
         {
-            using var document = JsonDocument.Parse(json);
-            var root = document.RootElement;
-            if (TryGetNonNullProperty(root, "error", out var error))
-                return Failed($"OpenAI Responses error: {FormatErrorElement(error)}");
+            using var doc = JsonDocument.Parse(json);
+            var root = doc.RootElement;
+            if (TryGetNonNull(root, "error", out var error))
+                return Failed($"OpenAI Responses error: {FormatError(error)}");
 
-            if (TryGetStringProperty(root, "status", out var status))
+            if (TryGetString(root, "status", out var status))
             {
-                if (string.Equals(status, "failed", StringComparison.OrdinalIgnoreCase))
-                    return Failed(TryGetErrorMessage(root) ?? "OpenAI Responses reported a failure.");
-                if (string.Equals(status, "incomplete", StringComparison.OrdinalIgnoreCase))
-                {
-                    string? reason = TryGetIncompleteReason(root);
-                    return Incomplete(reason != null
-                        ? $"OpenAI Responses output was incomplete ({reason})."
-                        : "OpenAI Responses output was incomplete.");
-                }
+                if (status.Equals("failed", StringComparison.OrdinalIgnoreCase))
+                    return Failed(GetErrorMessage(root) ?? "OpenAI Responses reported a failure.");
+                if (status.Equals("incomplete", StringComparison.OrdinalIgnoreCase))
+                    return FormatIncomplete(GetIncompleteReason(root));
             }
 
-            if (TryGetStringProperty(root, "output_text", out var outputText) && outputText.Length > 0)
-                return Completed(RemoveModelThinking(outputText));
-
+            if (TryGetString(root, "output_text", out var outputText) && outputText.Length > 0)
+                return Completed(RemoveThinking(outputText));
             if (!root.TryGetProperty("output", out var output) || output.ValueKind != JsonValueKind.Array)
                 return Failed("OpenAI Responses response is missing output text.");
 
-            var builder = new StringBuilder();
+            var sb = new StringBuilder();
             foreach (var item in output.EnumerateArray())
             {
-                if (!item.TryGetProperty("type", out var type) || type.GetString() != "message" ||
+                if (!TryGetString(item, "type", out var t) || t != "message" ||
                     !item.TryGetProperty("content", out var content) || content.ValueKind != JsonValueKind.Array)
                     continue;
-
-                foreach (var contentItem in content.EnumerateArray())
+                foreach (var c in content.EnumerateArray())
                 {
-                    if (contentItem.TryGetProperty("type", out var contentType) &&
-                        contentType.GetString() == "output_text" &&
-                        TryGetStringProperty(contentItem, "text", out var text))
-                        builder.Append(text);
+                    if (TryGetString(c, "type", out var ct) && ct == "output_text" && TryGetString(c, "text", out var text))
+                        sb.Append(text);
                 }
             }
-
-            return builder.Length == 0
-                ? Failed("OpenAI Responses response contains no output text.")
-                : Completed(RemoveModelThinking(builder.ToString()));
+            return sb.Length == 0 ? Failed("OpenAI Responses response contains no output text.") : Completed(RemoveThinking(sb.ToString()));
         }
 
         internal static async IAsyncEnumerable<TranslationUpdate> ParseOpenAIResponsesStreamAsync(
-            Stream stream,
-            [EnumeratorCancellation] CancellationToken token = default)
+            Stream stream, [EnumeratorCancellation] CancellationToken token = default)
         {
             bool completed = false;
-            var reasoningFilter = new ReasoningTextFilter();
+            var filter = new ReasoningTextFilter();
 
             await foreach (var item in ReadSseAsync(stream, token).WithCancellation(token))
             {
-                string eventType = item.Event;
-                if (string.IsNullOrEmpty(eventType) && TryGetEventType(item.Data, out var dataType))
-                    eventType = dataType;
+                using var doc = TryParseJson(item.Data);
+                var root = doc?.RootElement ?? default;
+                string eventType = !string.IsNullOrEmpty(item.Event)
+                    ? item.Event
+                    : (doc != null && TryGetString(root, "type", out var dt) ? dt : "");
 
                 if (eventType == "response.output_text.delta")
                 {
-                    if (!TryGetStringProperty(item.Data, "delta", out var delta))
+                    if (doc == null || !TryGetString(root, "delta", out var delta))
                     {
                         yield return Failed("OpenAI Responses delta is missing text.");
                         yield break;
                     }
-                    string visibleDelta = reasoningFilter.Append(delta);
-                    if (visibleDelta.Length > 0)
-                        yield return new TranslationUpdate(TranslationUpdateKind.Text, visibleDelta);
+                    string visible = filter.Append(delta);
+                    if (visible.Length > 0)
+                        yield return new TranslationUpdate(TranslationUpdateKind.Text, visible);
                 }
-                else if (eventType == "response.completed")
+                else if (eventType is "response.completed" or "response.incomplete")
                 {
-                    string? status = TryGetResponseStatus(item.Data);
+                    string? status = eventType == "response.incomplete" ? "incomplete" : GetResponseStatus(root);
                     if (string.Equals(status, "incomplete", StringComparison.OrdinalIgnoreCase))
                     {
-                        string tail = reasoningFilter.Flush();
+                        string tail = filter.Flush();
                         if (tail.Length > 0)
                             yield return new TranslationUpdate(TranslationUpdateKind.Text, tail);
-                        string? reason = TryGetIncompleteReason(item.Data);
-                        yield return Incomplete(reason != null
-                            ? $"OpenAI Responses output was incomplete ({reason})."
-                            : "OpenAI Responses output was incomplete.");
+                        yield return FormatIncomplete(doc != null ? GetIncompleteReason(root) : null);
                         yield break;
                     }
                     if (string.Equals(status, "failed", StringComparison.OrdinalIgnoreCase))
                     {
-                        yield return Failed(TryGetErrorMessage(item.Data) ?? "OpenAI Responses reported a failure.");
+                        yield return Failed((doc != null ? GetErrorMessage(root) : null) ?? "OpenAI Responses reported a failure.");
                         yield break;
                     }
                     completed = true;
                 }
-                else if (eventType == "response.incomplete")
+                else if (eventType is "response.failed" or "error")
                 {
-                    string tail = reasoningFilter.Flush();
-                    if (tail.Length > 0)
-                        yield return new TranslationUpdate(TranslationUpdateKind.Text, tail);
-                    string? reason = TryGetIncompleteReason(item.Data);
-                    yield return Incomplete(reason != null
-                        ? $"OpenAI Responses output was incomplete ({reason})."
-                        : "OpenAI Responses output was incomplete.");
-                    yield break;
-                }
-                else if (eventType == "response.failed")
-                {
-                    yield return Failed(TryGetErrorMessage(item.Data) ?? "OpenAI Responses reported a failure.");
-                    yield break;
-                }
-                else if (eventType == "error")
-                {
-                    yield return Failed(TryGetErrorMessage(item.Data) ?? "OpenAI Responses reported an error.");
+                    yield return Failed((doc != null ? GetErrorMessage(root) : null)
+                        ?? $"OpenAI Responses reported {(eventType == "error" ? "an error" : "a failure")}.");
                     yield break;
                 }
             }
 
-            string remainingText = reasoningFilter.Flush();
-            if (remainingText.Length > 0)
-                yield return new TranslationUpdate(TranslationUpdateKind.Text, remainingText);
+            string rest = filter.Flush();
+            if (rest.Length > 0)
+                yield return new TranslationUpdate(TranslationUpdateKind.Text, rest);
             yield return completed
                 ? new TranslationUpdate(TranslationUpdateKind.Completed)
                 : Incomplete("The OpenAI Responses stream ended before completion.");
         }
 
-        private static async IAsyncEnumerable<TranslationUpdate> Ollama(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
+        private static Task<TranslationUpdate> SendOllamaAsync(TranslationRequest req, CancellationToken token) =>
+            SendJsonAndParseAsync(
+                TextUtil.NormalizeUrl(req.Settings.ApiUrl + "/api/chat"),
+                new { model = req.Settings.ModelName, messages = BuildMessages(req), temperature = req.Settings.Temperature, stream = false, keep_alive = req.Settings.KeepAlive, think = false },
+                "",
+                body =>
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    return TryGetNonNull(doc.RootElement, "message", out var msg) && TryGetString(msg, "content", out var content)
+                        ? Completed(RemoveThinking(content))
+                        : Failed("Ollama response is missing text content.");
+                },
+                token);
+
+        private static Task<TranslationUpdate> SendLMStudioAsync(TranslationRequest req, CancellationToken token) =>
+            SendJsonAndParseAsync(
+                TextUtil.NormalizeUrl(req.Settings.ApiUrl) + "/chat",
+                new { model = req.Settings.ModelName, system_prompt = FormatPrompt(req), input = BuildInput(req), temperature = req.Settings.Temperature, stream = false, store = false },
+                "",
+                body =>
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    if (!doc.RootElement.TryGetProperty("output", out var output) || output.ValueKind != JsonValueKind.Array)
+                        return Failed("LM Studio response is missing output.");
+                    foreach (var item in output.EnumerateArray())
+                    {
+                        if (TryGetString(item, "type", out var t) && t == "message" && TryGetString(item, "content", out var content))
+                            return Completed(RemoveThinking(content));
+                    }
+                    return Failed("LM Studio response contains no message text.");
+                },
+                token);
+
+        private static Task<TranslationUpdate> SendOpenRouterAsync(TranslationRequest req, CancellationToken token) =>
+            SendJsonAndParseAsync(
+                "https://openrouter.ai/api/v1/chat/completions",
+                new { model = req.Settings.ModelName, messages = BuildMessages(req), temperature = req.Settings.Temperature, stream = false },
+                req.Settings.ApiKey,
+                body =>
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    if (TryGetNonNull(doc.RootElement, "error", out var error))
+                        return Failed($"OpenRouter error: {FormatError(error)}");
+                    if (!TryGetFirstArrayItem(doc.RootElement, "choices", out var choice) ||
+                        !TryGetNonNull(choice, "message", out var msg) || !TryGetString(msg, "content", out var content))
+                        return Failed("OpenRouter response is missing choices.");
+                    return Completed(RemoveThinking(content));
+                },
+                token);
+
+        private static Task<TranslationUpdate> SendGoogleAsync(TranslationRequest req, CancellationToken token) =>
+            SendJsonAndParseAsync(
+                $"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&tl={Uri.EscapeDataString(req.Settings.TargetLanguage)}&q={Uri.EscapeDataString(PrepareTraditionalText(req))}",
+                null, "",
+                body =>
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    var r = doc.RootElement;
+                    return r.ValueKind == JsonValueKind.Array && r.GetArrayLength() > 0 &&
+                        r[0].ValueKind == JsonValueKind.Array && r[0].GetArrayLength() > 0 &&
+                        r[0][0].GetString() is string text
+                        ? Completed(text)
+                        : Failed("Google response contains no translation.");
+                },
+                token, HttpMethod.Get);
+
+        private static async Task<TranslationUpdate> SendGoogle2Async(TranslationRequest req, CancellationToken token)
         {
-            await foreach (var update in SingleResultAsync(
-                cancellationToken => SendOllamaAsync(request, cancellationToken), token)
-                .WithCancellation(token))
-                yield return update;
+            string url = $"https://dictionaryextension-pa.googleapis.com/v1/dictionaryExtensionData?language={Uri.EscapeDataString(req.Settings.TargetLanguage)}&key=AIzaSyA6EEtrDCfBkHV8uU2lgGY-N383ZgAOo7Y&term={Uri.EscapeDataString(PrepareTraditionalText(req))}&strategy=2";
+            using var msg = new HttpRequestMessage(HttpMethod.Get, url);
+            msg.Headers.Add("x-referer", "chrome-extension://mgijmajocgfcbeboacabfgobmjgjcoja");
+            using var response = await SendAsync(msg, token);
+            if (!response.IsSuccessStatusCode)
+                return await CreateHttpErrorAsync(response, token);
+            using var doc = JsonDocument.Parse(await ReadBodyAsync(response.Content, token));
+            return TryGetNonNull(doc.RootElement, "translateResponse", out var tr) && TryGetString(tr, "translateText", out var text)
+                ? Completed(text)
+                : Failed("Google2 response contains no translation.");
         }
 
-        private static async Task<TranslationUpdate> SendOllamaAsync(TranslationRequest request, CancellationToken token)
-        {
-            var body = new OllamaRequestData(
-                request.Settings.ModelName,
-                BuildMessages(request),
-                request.Settings.Temperature)
+        private static Task<TranslationUpdate> SendDeepLAsync(TranslationRequest req, CancellationToken token) =>
+            SendJsonAndParseAsync(
+                TextUtil.NormalizeUrl(req.Settings.ApiUrl),
+                new { text = new[] { PrepareTraditionalText(req) }, target_lang = MapLang(DeepLConfig.SupportedLanguages, req.Settings.TargetLanguage) },
+                req.Settings.ApiKey,
+                body =>
+                {
+                    using var doc = JsonDocument.Parse(body);
+                    return TryGetFirstArrayItem(doc.RootElement, "translations", out var item) && TryGetString(item, "text", out var text)
+                        ? Completed(text)
+                        : Failed("DeepL response contains no translation.");
+                },
+                token, authScheme: "DeepL-Auth-Key");
+
+        private static Task<TranslationUpdate> SendYoudaoAsync(TranslationRequest req, CancellationToken token) =>
+            SendSignedFormAsync(req, YoudaoConfig.SupportedLanguages, "AppKey", "appKey", body =>
             {
-                stream = false,
-                keep_alive = request.Settings.KeepAlive
-            };
-            using var response = await SendJsonAsync(
-                TextUtil.NormalizeUrl(request.Settings.ApiUrl + "/api/chat"), body, string.Empty, token);
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
+                using var doc = JsonDocument.Parse(body);
+                string? code = TryGetString(doc.RootElement, "errorCode", out var c) ? c : null;
+                if (code != "0")
+                    return Failed($"Youdao error: {code}");
+                return TryGetFirstArrayItem(doc.RootElement, "translation", out var item) && item.GetString() is string text
+                    ? Completed(text)
+                    : Failed("Youdao response contains no translation.");
+            }, token);
 
-            var result = JsonSerializer.Deserialize<OllamaConfig.Response>(
-                await ReadAsStringWithTimeoutAsync(response.Content, token));
-            return result?.message?.content is string content
-                ? Completed(RemoveModelThinking(content))
-                : Failed("Ollama response is missing text content.");
-        }
-
-        private static async IAsyncEnumerable<TranslationUpdate> LMStudio(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
-        {
-            await foreach (var update in SingleResultAsync(
-                cancellationToken => SendLMStudioAsync(request, cancellationToken), token)
-                .WithCancellation(token))
-                yield return update;
-        }
-
-        private static async Task<TranslationUpdate> SendLMStudioAsync(TranslationRequest request, CancellationToken token)
-        {
-            var body = new
+        private static Task<TranslationUpdate> SendBaiduAsync(TranslationRequest req, CancellationToken token) =>
+            SendSignedFormAsync(req, BaiduConfig.SupportedLanguages, "AppId", "appid", body =>
             {
-                model = request.Settings.ModelName,
-                system_prompt = FormatPrompt(request),
-                input = BuildInput(request),
-                temperature = request.Settings.Temperature,
-                stream = false,
-                store = false
-            };
-            using var response = await SendJsonAsync(
-                TextUtil.NormalizeUrl(request.Settings.ApiUrl) + "/chat", body, string.Empty, token);
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
+                using var doc = JsonDocument.Parse(body);
+                if (TryGetString(doc.RootElement, "error_code", out var code) && code != "0")
+                    return Failed($"Baidu error: {code}");
+                return TryGetFirstArrayItem(doc.RootElement, "trans_result", out var item) && TryGetString(item, "dst", out var text)
+                    ? Completed(text)
+                    : Failed("Baidu response contains no translation.");
+            }, token);
 
-            using var document = JsonDocument.Parse(await ReadAsStringWithTimeoutAsync(response.Content, token));
-            if (!document.RootElement.TryGetProperty("output", out var output) ||
-                output.ValueKind != JsonValueKind.Array)
-                return Failed("LM Studio response is missing output.");
-
-            foreach (var item in output.EnumerateArray())
+        private static async Task<TranslationUpdate> SendSignedFormAsync(
+            TranslationRequest req, Dictionary<string, string> langs, string paramKey, string formKey,
+            Func<string, TranslationUpdate> parse, CancellationToken token)
+        {
+            ValidateUrl(req.Settings.ApiUrl);
+            string text = PrepareTraditionalText(req);
+            string appId = req.Settings.Parameter(paramKey);
+            string salt = DateTime.UtcNow.Ticks.ToString(CultureInfo.InvariantCulture);
+            string sign = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes($"{appId}{text}{salt}{req.Settings.ApiSecret}"))).ToLowerInvariant();
+            using var content = new FormUrlEncodedContent(new Dictionary<string, string>
             {
-                if (item.TryGetProperty("type", out var type) && type.GetString() == "message" &&
-                    TryGetStringProperty(item, "content", out var content))
-                    return Completed(RemoveModelThinking(content));
-            }
-            return Failed("LM Studio response contains no message text.");
+                ["q"] = text, ["from"] = "auto", ["to"] = MapLang(langs, req.Settings.TargetLanguage),
+                [formKey] = appId, ["salt"] = salt, ["sign"] = sign
+            });
+            using var msg = new HttpRequestMessage(HttpMethod.Post, req.Settings.ApiUrl) { Content = content };
+            using var response = await SendAsync(msg, token);
+            return response.IsSuccessStatusCode ? parse(await ReadBodyAsync(response.Content, token)) : await CreateHttpErrorAsync(response, token);
         }
 
-        private static async IAsyncEnumerable<TranslationUpdate> OpenRouter(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
+        private static Task<TranslationUpdate> SendMTranServerAsync(TranslationRequest req, CancellationToken token) =>
+            SendJsonAndParseAsync(
+                TextUtil.NormalizeUrl(req.Settings.ApiUrl),
+                new { text = PrepareTraditionalText(req), to = MapLang(MTranServerConfig.SupportedLanguages, req.Settings.TargetLanguage), from = req.Settings.Parameter("SourceLanguage") },
+                req.Settings.ApiKey,
+                body => ExtractStringField(body, "result", "MTranServer"),
+                token);
+
+        private static Task<TranslationUpdate> SendLibreTranslateAsync(TranslationRequest req, CancellationToken token) =>
+            SendJsonAndParseAsync(
+                TextUtil.NormalizeUrl(req.Settings.ApiUrl),
+                new { q = PrepareTraditionalText(req), target = MapLang(LibreTranslateConfig.SupportedLanguages, req.Settings.TargetLanguage), source = "auto", format = "text", api_key = req.Settings.ApiKey },
+                "",
+                body => ExtractStringField(body, "translatedText", "LibreTranslate"),
+                token);
+
+        private static TranslationUpdate ExtractStringField(string body, string field, string apiName)
         {
-            await foreach (var update in SingleResultAsync(
-                cancellationToken => SendOpenRouterAsync(request, cancellationToken), token)
-                .WithCancellation(token))
-                yield return update;
+            using var doc = JsonDocument.Parse(body);
+            return TryGetString(doc.RootElement, field, out var text)
+                ? Completed(text)
+                : Failed($"{apiName} response contains no translation.");
         }
 
-        private static async Task<TranslationUpdate> SendOpenRouterAsync(TranslationRequest request, CancellationToken token)
-        {
-            var body = new ChatCompletionsRequestData(
-                request.Settings.ModelName,
-                BuildMessages(request),
-                request.Settings.Temperature)
-            {
-                stream = false
-            };
-            using var response = await SendJsonAsync(
-                "https://openrouter.ai/api/v1/chat/completions", body, request.Settings.ApiKey, token);
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
+        private static string MapLang(Dictionary<string, string> map, string lang) => map.GetValueOrDefault(lang, lang);
+        private static TranslationUpdate Completed(string text) => new(TranslationUpdateKind.Completed, text);
+        private static TranslationUpdate Failed(string error) => new(TranslationUpdateKind.Failed, Error: error);
+        private static TranslationUpdate Incomplete(string error) => new(TranslationUpdateKind.Incomplete, Error: error);
+        private static TranslationUpdate FormatIncomplete(string? reason) =>
+            Incomplete(reason != null ? $"OpenAI Responses output was incomplete ({reason})." : "OpenAI Responses output was incomplete.");
 
-            using var document = JsonDocument.Parse(await ReadAsStringWithTimeoutAsync(response.Content, token));
-            if (TryGetNonNullProperty(document.RootElement, "error", out var error))
-                return Failed($"OpenRouter error: {FormatErrorElement(error)}");
-            if (!document.RootElement.TryGetProperty("choices", out var choices) ||
-                choices.ValueKind != JsonValueKind.Array || choices.GetArrayLength() == 0)
-                return Failed("OpenRouter response is missing choices.");
-            var message = choices[0].GetProperty("message");
-            return Completed(RemoveModelThinking(message.GetProperty("content").GetString() ?? string.Empty));
-        }
-
-        private static async IAsyncEnumerable<TranslationUpdate> Google(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
-        {
-            await foreach (var update in SingleResultAsync(
-                cancellationToken => SendGoogleAsync(request, cancellationToken), token)
-                .WithCancellation(token))
-                yield return update;
-        }
-
-        private static async Task<TranslationUpdate> SendGoogleAsync(TranslationRequest request, CancellationToken token)
-        {
-            string text = PrepareTraditionalText(request);
-            string encodedText = Uri.EscapeDataString(text);
-            string url = $"https://clients5.google.com/translate_a/t?client=dict-chrome-ex&sl=auto&" +
-                         $"tl={Uri.EscapeDataString(request.Settings.TargetLanguage)}&q={encodedText}";
-            using var response = await SendJsonAsync(url, null, string.Empty, token, HttpMethod.Get);
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
-            var result = JsonSerializer.Deserialize<List<List<string>>>(
-                await ReadAsStringWithTimeoutAsync(response.Content, token));
-            return result?[0]?[0] is string translated
-                ? Completed(translated)
-                : Failed("Google response contains no translation.");
-        }
-
-        private static async IAsyncEnumerable<TranslationUpdate> Google2(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
-        {
-            await foreach (var update in SingleResultAsync(
-                cancellationToken => SendGoogle2Async(request, cancellationToken), token)
-                .WithCancellation(token))
-                yield return update;
-        }
-
-        private static async Task<TranslationUpdate> SendGoogle2Async(TranslationRequest request, CancellationToken token)
-        {
-            string encodedText = Uri.EscapeDataString(PrepareTraditionalText(request));
-            string url = $"https://dictionaryextension-pa.googleapis.com/v1/dictionaryExtensionData?" +
-                         $"language={Uri.EscapeDataString(request.Settings.TargetLanguage)}&" +
-                         $"key=AIzaSyA6EEtrDCfBkHV8uU2lgGY-N383ZgAOo7Y&term={encodedText}&strategy=2";
-            using var requestMessage = new HttpRequestMessage(HttpMethod.Get, url);
-            requestMessage.Headers.Add("x-referer", "chrome-extension://mgijmajocgfcbeboacabfgobmjgjcoja");
-            using var response = await SendAsync(requestMessage, token);
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
-            using var document = JsonDocument.Parse(await ReadAsStringWithTimeoutAsync(response.Content, token));
-            if (!document.RootElement.TryGetProperty("translateResponse", out var translated) ||
-                !TryGetStringProperty(translated, "translateText", out var text))
-                return Failed("Google2 response contains no translation.");
-            return Completed(text);
-        }
-
-        private static async IAsyncEnumerable<TranslationUpdate> DeepL(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
-        {
-            await foreach (var update in SingleResultAsync(
-                cancellationToken => SendDeepLAsync(request, cancellationToken), token)
-                .WithCancellation(token))
-                yield return update;
-        }
-
-        private static async Task<TranslationUpdate> SendDeepLAsync(TranslationRequest request, CancellationToken token)
-        {
-            string language = DeepLConfig.SupportedLanguages.TryGetValue(
-                request.Settings.TargetLanguage, out var value) ? value : request.Settings.TargetLanguage;
-            var body = new { text = new[] { PrepareTraditionalText(request) }, target_lang = language };
-            using var response = await SendJsonAsync(
-                TextUtil.NormalizeUrl(request.Settings.ApiUrl), body, request.Settings.ApiKey, token,
-                authorizationScheme: "DeepL-Auth-Key");
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
-            using var document = JsonDocument.Parse(await ReadAsStringWithTimeoutAsync(response.Content, token));
-            var translations = document.RootElement.GetProperty("translations");
-            return translations.GetArrayLength() == 0
-                ? Failed("DeepL response contains no translation.")
-                : Completed(translations[0].GetProperty("text").GetString() ?? string.Empty);
-        }
-
-        private static async IAsyncEnumerable<TranslationUpdate> Youdao(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
-        {
-            await foreach (var update in SingleResultAsync(
-                cancellationToken => SendYoudaoAsync(request, cancellationToken), token)
-                .WithCancellation(token))
-                yield return update;
-        }
-
-        private static async Task<TranslationUpdate> SendYoudaoAsync(TranslationRequest request, CancellationToken token)
-        {
-            ValidateEndpointUrl(request.Settings.ApiUrl);
-            string language = YoudaoConfig.SupportedLanguages.TryGetValue(
-                request.Settings.TargetLanguage, out var value) ? value : request.Settings.TargetLanguage;
-            string text = PrepareTraditionalText(request);
-            string salt = DateTime.UtcNow.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            string sign = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(
-                $"{request.Settings.Parameter("AppKey")}{text}{salt}{request.Settings.ApiSecret}")))
-                .ToLowerInvariant();
-            var parameters = new Dictionary<string, string>
-            {
-                ["q"] = text,
-                ["from"] = "auto",
-                ["to"] = language,
-                ["appKey"] = request.Settings.Parameter("AppKey"),
-                ["salt"] = salt,
-                ["sign"] = sign
-            };
-            using var content = new FormUrlEncodedContent(parameters);
-            using var message = new HttpRequestMessage(HttpMethod.Post, request.Settings.ApiUrl) { Content = content };
-            using var response = await SendAsync(message, token);
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
-            var result = JsonSerializer.Deserialize<YoudaoConfig.TranslationResult>(
-                await ReadAsStringWithTimeoutAsync(response.Content, token));
-            if (result?.errorCode != "0")
-                return Failed($"Youdao error: {result?.errorCode}");
-            return result.translation?.FirstOrDefault() is string translated
-                ? Completed(translated)
-                : Failed("Youdao response contains no translation.");
-        }
-
-        private static async IAsyncEnumerable<TranslationUpdate> MTranServer(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
-        {
-            await foreach (var update in SingleResultAsync(
-                cancellationToken => SendMTranServerAsync(request, cancellationToken), token)
-                .WithCancellation(token))
-                yield return update;
-        }
-
-        private static async Task<TranslationUpdate> SendMTranServerAsync(TranslationRequest request, CancellationToken token)
-        {
-            string targetLanguage = MTranServerConfig.SupportedLanguages.TryGetValue(
-                request.Settings.TargetLanguage, out var value) ? value : request.Settings.TargetLanguage;
-            var body = new
-            {
-                text = PrepareTraditionalText(request),
-                to = targetLanguage,
-                from = request.Settings.Parameter("SourceLanguage")
-            };
-            using var response = await SendJsonAsync(
-                TextUtil.NormalizeUrl(request.Settings.ApiUrl), body, request.Settings.ApiKey, token);
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
-            var result = JsonSerializer.Deserialize<MTranServerConfig.Response>(
-                await ReadAsStringWithTimeoutAsync(response.Content, token));
-            return result?.result is string translated
-                ? Completed(translated)
-                : Failed("MTranServer response contains no translation.");
-        }
-
-        private static async IAsyncEnumerable<TranslationUpdate> Baidu(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
-        {
-            await foreach (var update in SingleResultAsync(
-                cancellationToken => SendBaiduAsync(request, cancellationToken), token)
-                .WithCancellation(token))
-                yield return update;
-        }
-
-        private static async Task<TranslationUpdate> SendBaiduAsync(TranslationRequest request, CancellationToken token)
-        {
-            ValidateEndpointUrl(request.Settings.ApiUrl);
-            string language = BaiduConfig.SupportedLanguages.TryGetValue(
-                request.Settings.TargetLanguage, out var value) ? value : request.Settings.TargetLanguage;
-            string text = PrepareTraditionalText(request);
-            string salt = DateTime.UtcNow.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture);
-            string sign = Convert.ToHexString(MD5.HashData(Encoding.UTF8.GetBytes(
-                $"{request.Settings.Parameter("AppId")}{text}{salt}{request.Settings.ApiSecret}")))
-                .ToLowerInvariant();
-            var parameters = new Dictionary<string, string>
-            {
-                ["q"] = text,
-                ["from"] = "auto",
-                ["to"] = language,
-                ["appid"] = request.Settings.Parameter("AppId"),
-                ["salt"] = salt,
-                ["sign"] = sign
-            };
-            using var content = new FormUrlEncodedContent(parameters);
-            using var message = new HttpRequestMessage(HttpMethod.Post, request.Settings.ApiUrl) { Content = content };
-            using var response = await SendAsync(message, token);
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
-            var result = JsonSerializer.Deserialize<BaiduConfig.TranslationResult>(
-                await ReadAsStringWithTimeoutAsync(response.Content, token));
-            if (result?.error_code is not null && result.error_code != "0")
-                return Failed($"Baidu error: {result.error_code}");
-            return result?.trans_result?.FirstOrDefault()?.dst is string translated
-                ? Completed(translated)
-                : Failed("Baidu response contains no translation.");
-        }
-
-        private static async IAsyncEnumerable<TranslationUpdate> LibreTranslate(
-            TranslationRequest request,
-            [EnumeratorCancellation] CancellationToken token = default)
-        {
-            await foreach (var update in SingleResultAsync(
-                cancellationToken => SendLibreTranslateAsync(request, cancellationToken), token)
-                .WithCancellation(token))
-                yield return update;
-        }
-
-        private static async Task<TranslationUpdate> SendLibreTranslateAsync(TranslationRequest request, CancellationToken token)
-        {
-            string targetLanguage = LibreTranslateConfig.SupportedLanguages.TryGetValue(
-                request.Settings.TargetLanguage, out var value) ? value : request.Settings.TargetLanguage;
-            var body = new
-            {
-                q = PrepareTraditionalText(request),
-                target = targetLanguage,
-                source = "auto",
-                format = "text",
-                api_key = request.Settings.ApiKey
-            };
-            using var response = await SendJsonAsync(
-                TextUtil.NormalizeUrl(request.Settings.ApiUrl), body, string.Empty, token);
-            if (!response.IsSuccessStatusCode)
-                return await CreateHttpErrorAsync(response, token);
-            var result = JsonSerializer.Deserialize<LibreTranslateConfig.Response>(
-                await ReadAsStringWithTimeoutAsync(response.Content, token));
-            return result?.translatedText is string translated
-                ? Completed(translated)
-                : Failed("LibreTranslate response contains no translation.");
-        }
-
-        private static TranslationUpdate Completed(string text) =>
-            new(TranslationUpdateKind.Completed, text);
-
-        private static TranslationUpdate Failed(string error) =>
-            new(TranslationUpdateKind.Failed, Error: error);
-
-        private static TranslationUpdate Incomplete(string error) =>
-            new(TranslationUpdateKind.Incomplete, Error: error);
-
-        private static bool IsTruncatedFinishReason(string? finishReason) =>
+        private static bool IsTruncated(string? finishReason) =>
             string.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(finishReason, "content_filter", StringComparison.OrdinalIgnoreCase);
 
         internal static List<BaseLLMConfig.Message> BuildMessages(TranslationRequest request)
         {
-            var messages = new List<BaseLLMConfig.Message>
-            {
-                new() { role = "system", content = FormatPrompt(request) }
-            };
-            foreach (var context in request.Contexts)
-            {
-                messages.Add(new BaseLLMConfig.Message { role = "user", content = context.SourceText });
-                messages.Add(new BaseLLMConfig.Message { role = "assistant", content = context.TranslatedText });
-            }
-            messages.Add(new BaseLLMConfig.Message { role = "user", content = $"🔤 {request.Text} 🔤" });
+            var messages = new List<BaseLLMConfig.Message> { new() { role = "system", content = FormatPrompt(request) } };
+            messages.AddRange(BuildResponsesInput(request));
             return messages;
         }
 
         internal static List<BaseLLMConfig.Message> BuildResponsesInput(TranslationRequest request)
         {
-            var items = new List<BaseLLMConfig.Message>();
-            foreach (var context in request.Contexts)
+            var items = new List<BaseLLMConfig.Message>(request.Contexts.Count * 2 + 1);
+            foreach (var c in request.Contexts)
             {
-                items.Add(new BaseLLMConfig.Message { role = "user", content = context.SourceText });
-                items.Add(new BaseLLMConfig.Message { role = "assistant", content = context.TranslatedText });
+                items.Add(new() { role = "user", content = c.SourceText });
+                items.Add(new() { role = "assistant", content = c.TranslatedText });
             }
-            items.Add(new BaseLLMConfig.Message { role = "user", content = $"🔤 {request.Text} 🔤" });
+            items.Add(new() { role = "user", content = $"🔤 {request.Text} 🔤" });
             return items;
         }
 
@@ -818,135 +476,99 @@ namespace LiveCaptionsTranslator.apis
         {
             if (request.Contexts.Count == 0)
                 return $"🔤 {request.Text} 🔤";
-
-            var builder = new StringBuilder();
-            builder.AppendLine("Previous context (for reference only, do not translate or repeat):");
-            foreach (var context in request.Contexts)
-                builder.Append(context.SourceText).Append(" → ")
-                    .Append(context.TranslatedText).AppendLine();
-            builder.Append("🔤 ").Append(request.Text).Append(" 🔤");
-            return builder.ToString();
+            var sb = new StringBuilder().AppendLine("Previous context (for reference only, do not translate or repeat):");
+            foreach (var c in request.Contexts)
+                sb.Append(c.SourceText).Append(" → ").AppendLine(c.TranslatedText);
+            return sb.Append("🔤 ").Append(request.Text).Append(" 🔤").ToString();
         }
 
-        private static string FormatPrompt(TranslationRequest request) =>
-            string.Format(request.Settings.Prompt, request.Settings.TargetLanguage);
+        private static string FormatPrompt(TranslationRequest r) => string.Format(r.Settings.Prompt, r.Settings.TargetLanguage);
+        private static string PrepareTraditionalText(TranslationRequest r) =>
+            !r.Settings.ContextAware || r.Contexts.Count == 0
+                ? r.Text
+                : $"{string.Join(" ", r.Contexts.Select(c => c.SourceText))} 🔤 {r.Text} 🔤";
+        private static string RemoveThinking(string value) => RegexPatterns.ModelThinking().Replace(value, "");
 
-        private static string PrepareTraditionalText(TranslationRequest request)
+        private static void ValidateUrl(string url)
         {
-            if (!request.Settings.ContextAware || request.Contexts.Count == 0)
-                return request.Text;
-            var context = string.Join(" ", request.Contexts.Select(item => item.SourceText));
-            return $"{context} 🔤 {request.Text} 🔤";
-        }
-
-        private static string RemoveModelThinking(string value) => RegexPatterns.ModelThinking().Replace(value, "");
-
-        private static void ValidateEndpointUrl(string url)
-        {
-            if (string.IsNullOrWhiteSpace(url) ||
-                !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
+            if (string.IsNullOrWhiteSpace(url) || !Uri.TryCreate(url, UriKind.Absolute, out var uri) ||
                 (uri.Scheme != Uri.UriSchemeHttp && uri.Scheme != Uri.UriSchemeHttps))
-            {
                 throw new InvalidOperationException("API URL is empty or invalid. Please configure a valid HTTP(S) URL.");
-            }
+        }
+
+        private static async Task<TranslationUpdate> SendJsonAndParseAsync(
+            string url, object? body, string apiKey, Func<string, TranslationUpdate> parse,
+            CancellationToken token, HttpMethod? method = null, string? authScheme = null)
+        {
+            using var response = await SendJsonAsync(url, body, apiKey, token, method, authScheme);
+            return response.IsSuccessStatusCode
+                ? parse(await ReadBodyAsync(response.Content, token))
+                : await CreateHttpErrorAsync(response, token);
         }
 
         private static async Task<HttpResponseMessage> SendJsonAsync(
-            string url,
-            object? body,
-            string apiKey,
-            CancellationToken token,
-            HttpMethod? method = null,
-            string? authorizationScheme = null)
+            string url, object? body, string apiKey, CancellationToken token,
+            HttpMethod? method = null, string? authScheme = null)
         {
-            ValidateEndpointUrl(url);
+            ValidateUrl(url);
             using var request = new HttpRequestMessage(method ?? HttpMethod.Post, url);
             if (body != null)
-            {
-                string json = JsonSerializer.Serialize(body, body.GetType());
-                request.Content = new StringContent(json, Encoding.UTF8, "application/json");
-            }
+                request.Content = new StringContent(JsonSerializer.Serialize(body, body.GetType()), Encoding.UTF8, "application/json");
             if (!string.IsNullOrWhiteSpace(apiKey))
             {
-                if (authorizationScheme == null)
+                if (authScheme == null)
                     request.Headers.Authorization = new AuthenticationHeaderValue("Bearer", apiKey);
                 else
-                    request.Headers.TryAddWithoutValidation("Authorization", $"{authorizationScheme} {apiKey}");
+                    request.Headers.TryAddWithoutValidation("Authorization", $"{authScheme} {apiKey}");
             }
             return await SendAsync(request, token);
         }
 
-        private static async Task<HttpResponseMessage> SendAsync(
-            HttpRequestMessage request,
-            CancellationToken token)
+        private static async Task<T> WithTimeoutAsync<T>(
+            Func<CancellationToken, Task<T>> operation, int seconds, string timeoutMessage, CancellationToken token)
         {
             using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(ResponseHeaderTimeoutSeconds));
-            try
-            {
-                return await client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, timeout.Token);
-            }
+            timeout.CancelAfter(TimeSpan.FromSeconds(seconds));
+            try { return await operation(timeout.Token); }
             catch (OperationCanceledException) when (!token.IsCancellationRequested)
             {
-                throw new TimeoutException("Timed out waiting for translation server response headers.");
+                throw new TimeoutException(timeoutMessage);
             }
         }
 
-        private static async Task<string> ReadAsStringWithTimeoutAsync(
-            HttpContent content,
-            CancellationToken token)
-        {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(StreamReadTimeoutSeconds));
-            try
-            {
-                return await content.ReadAsStringAsync(timeout.Token);
-            }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested)
-            {
-                throw new TimeoutException("Timed out reading translation response body.");
-            }
-        }
+        private static Task<HttpResponseMessage> SendAsync(HttpRequestMessage request, CancellationToken token) =>
+            WithTimeoutAsync(ct => client.SendAsync(request, HttpCompletionOption.ResponseHeadersRead, ct),
+                HeaderTimeoutSeconds, "Timed out waiting for translation server response headers.", token);
 
-        private static async Task<TranslationUpdate> CreateHttpErrorAsync(
-            HttpResponseMessage response,
-            CancellationToken token)
-        {
-            string body = await ReadAsStringWithTimeoutAsync(response.Content, token);
-            return Failed($"HTTP {(int)response.StatusCode} ({response.StatusCode}): {body}");
-        }
+        private static Task<string> ReadBodyAsync(HttpContent content, CancellationToken token) =>
+            WithTimeoutAsync(ct => content.ReadAsStringAsync(ct),
+                ReadTimeoutSeconds, "Timed out reading translation response body.", token);
+
+        private static async Task<TranslationUpdate> CreateHttpErrorAsync(HttpResponseMessage response, CancellationToken token) =>
+            Failed($"HTTP {(int)response.StatusCode} ({response.StatusCode}): {await ReadBodyAsync(response.Content, token)}");
 
         internal static async IAsyncEnumerable<SseEvent> ReadSseAsync(
-            Stream stream,
-            [EnumeratorCancellation] CancellationToken token = default)
+            Stream stream, [EnumeratorCancellation] CancellationToken token = default)
         {
-            using var reader = new StreamReader(stream, Encoding.UTF8, detectEncodingFromByteOrderMarks: false, leaveOpen: true);
+            using var reader = new StreamReader(stream, Encoding.UTF8, false, leaveOpen: true);
             string? eventName = null;
             var data = new StringBuilder();
             while (true)
             {
-                string? line = await ReadLineWithTimeoutAsync(reader, token);
-                if (line == null)
+                string? line = await WithTimeoutAsync(ct => reader.ReadLineAsync(ct).AsTask(),
+                    ReadTimeoutSeconds, "Timed out waiting for next translation stream chunk.", token);
+                if (line is null or "")
                 {
                     if (data.Length > 0)
                     {
                         if (data[^1] == '\n')
                             data.Length--;
-                        yield return new SseEvent(eventName ?? string.Empty, data.ToString());
-                    }
-                    yield break;
-                }
-
-                if (line.Length == 0)
-                {
-                    if (data.Length > 0)
-                    {
-                        if (data[^1] == '\n')
-                            data.Length--;
-                        yield return new SseEvent(eventName ?? string.Empty, data.ToString());
+                        yield return new SseEvent(eventName ?? "", data.ToString());
                         data.Clear();
                         eventName = null;
                     }
+                    if (line == null)
+                        yield break;
                     continue;
                 }
                 if (line.StartsWith(':'))
@@ -954,47 +576,25 @@ namespace LiveCaptionsTranslator.apis
                 if (line.StartsWith("event:", StringComparison.Ordinal))
                     eventName = line[6..].Trim();
                 else if (line.StartsWith("data:", StringComparison.Ordinal))
-                {
-                    string value = line.Length > 5 && line[5] == ' ' ? line[6..] : line[5..];
-                    data.Append(value).Append('\n');
-                }
+                    data.Append(line.Length > 5 && line[5] == ' ' ? line[6..] : line[5..]).Append('\n');
             }
         }
 
-        private static async Task<string?> ReadLineWithTimeoutAsync(StreamReader reader, CancellationToken token)
+        private static bool TryParseChatDelta(string json, out string delta, out string? finishReason, out string? error)
         {
-            using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
-            timeout.CancelAfter(TimeSpan.FromSeconds(StreamReadTimeoutSeconds));
-            try
-            {
-                return await reader.ReadLineAsync(timeout.Token);
-            }
-            catch (OperationCanceledException) when (!token.IsCancellationRequested)
-            {
-                throw new TimeoutException("Timed out waiting for next translation stream chunk.");
-            }
-        }
-
-        private static bool TryParseChatDelta(
-            string json,
-            out string delta,
-            out string? finishReason,
-            out string? error)
-        {
-            delta = string.Empty;
+            delta = "";
             finishReason = null;
             error = null;
             try
             {
-                using var document = JsonDocument.Parse(json);
-                var root = document.RootElement;
-                if (TryGetNonNullProperty(root, "error", out var errorElement))
+                using var doc = JsonDocument.Parse(json);
+                var root = doc.RootElement;
+                if (TryGetNonNull(root, "error", out var err))
                 {
-                    error = $"OpenAI Chat Completions error: {FormatErrorElement(errorElement)}";
+                    error = $"OpenAI Chat Completions error: {FormatError(err)}";
                     return false;
                 }
-                if (!root.TryGetProperty("choices", out var choices) ||
-                    choices.ValueKind != JsonValueKind.Array)
+                if (!root.TryGetProperty("choices", out var choices) || choices.ValueKind != JsonValueKind.Array)
                 {
                     error = "OpenAI Chat Completions event is missing choices.";
                     return false;
@@ -1003,13 +603,10 @@ namespace LiveCaptionsTranslator.apis
                     return true;
 
                 var choice = choices[0];
-                if (choice.TryGetProperty("finish_reason", out var finish) && finish.ValueKind == JsonValueKind.String)
-                    finishReason = finish.GetString();
-                if (choice.TryGetProperty("delta", out var deltaElement) &&
-                    deltaElement.ValueKind == JsonValueKind.Object &&
-                    deltaElement.TryGetProperty("content", out var content) &&
-                    content.ValueKind == JsonValueKind.String)
-                    delta = content.GetString() ?? string.Empty;
+                if (TryGetString(choice, "finish_reason", out var finish))
+                    finishReason = finish;
+                if (TryGetNonNull(choice, "delta", out var deltaEl) && TryGetString(deltaEl, "content", out var content))
+                    delta = content;
                 return true;
             }
             catch (JsonException ex)
@@ -1019,218 +616,121 @@ namespace LiveCaptionsTranslator.apis
             }
         }
 
-        private static bool TryGetEventType(string json, out string eventType)
+        private static JsonDocument? TryParseJson(string json)
         {
-            eventType = string.Empty;
-            try
-            {
-                using var document = JsonDocument.Parse(json);
-                return document.RootElement.TryGetProperty("type", out var type) &&
-                    type.ValueKind == JsonValueKind.String &&
-                    (eventType = type.GetString() ?? string.Empty).Length > 0;
-            }
-            catch (JsonException)
-            {
-                return false;
-            }
+            try { return JsonDocument.Parse(json); }
+            catch (JsonException) { return null; }
         }
 
-        private static bool TryGetNonNullProperty(JsonElement element, string name, out JsonElement value)
+        private static bool TryGetNonNull(JsonElement el, string name, out JsonElement value)
         {
-            if (element.ValueKind == JsonValueKind.Object &&
-                element.TryGetProperty(name, out value) &&
-                value.ValueKind != JsonValueKind.Null &&
-                value.ValueKind != JsonValueKind.Undefined)
-            {
+            if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out value) &&
+                value.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined))
                 return true;
-            }
             value = default;
             return false;
         }
 
-        private static bool TryGetStringProperty(JsonElement element, string name, out string value)
+        private static bool TryGetString(JsonElement el, string name, out string value)
         {
-            value = string.Empty;
-            return element.ValueKind == JsonValueKind.Object &&
-                element.TryGetProperty(name, out var property) &&
-                property.ValueKind == JsonValueKind.String &&
-                (value = property.GetString() ?? string.Empty) is not null;
+            value = "";
+            if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var prop) && prop.ValueKind == JsonValueKind.String)
+            {
+                value = prop.GetString() ?? "";
+                return true;
+            }
+            return false;
         }
 
-        private static bool TryGetStringProperty(string json, string name, out string value)
+        private static bool TryGetFirstArrayItem(JsonElement el, string name, out JsonElement item)
         {
-            value = string.Empty;
-            try
+            if (el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var arr) &&
+                arr.ValueKind == JsonValueKind.Array && arr.GetArrayLength() > 0)
             {
-                using var document = JsonDocument.Parse(json);
-                return TryGetStringProperty(document.RootElement, name, out value);
+                item = arr[0];
+                return true;
             }
-            catch (JsonException)
-            {
-                return false;
-            }
+            item = default;
+            return false;
         }
 
-        private static string? TryGetResponseStatus(string json)
-        {
-            try
-            {
-                using var document = JsonDocument.Parse(json);
-                var root = document.RootElement;
-                if (TryGetNonNullProperty(root, "response", out var response) &&
-                    TryGetStringProperty(response, "status", out var nestedStatus))
-                    return nestedStatus;
-                return TryGetStringProperty(root, "status", out var status) ? status : null;
-            }
-            catch (JsonException)
-            {
-                return null;
-            }
-        }
+        private static string? GetResponseStatus(JsonElement root) =>
+            TryGetNonNull(root, "response", out var resp) && TryGetString(resp, "status", out var s) ? s
+            : TryGetString(root, "status", out var rootStatus) ? rootStatus : null;
 
-        private static string? TryGetIncompleteReason(string json)
-        {
-            try
-            {
-                using var document = JsonDocument.Parse(json);
-                return TryGetIncompleteReason(document.RootElement);
-            }
-            catch (JsonException)
-            {
-                return null;
-            }
-        }
+        private static string? GetIncompleteReason(JsonElement root) =>
+            TryGetNonNull(root, "response", out var resp) && GetIncompleteReason(resp) is string nested ? nested
+            : TryGetNonNull(root, "incomplete_details", out var details) && TryGetString(details, "reason", out var reason) && !string.IsNullOrWhiteSpace(reason) ? reason : null;
 
-        private static string? TryGetIncompleteReason(JsonElement root)
-        {
-            if (TryGetNonNullProperty(root, "response", out var response))
-            {
-                string? nested = TryGetIncompleteReason(response);
-                if (nested != null)
-                    return nested;
-            }
+        private static string? GetErrorMessage(JsonElement root) =>
+            TryGetNonNull(root, "error", out var err) ? FormatError(err)
+            : TryGetNonNull(root, "response", out var resp) && TryGetNonNull(resp, "error", out var rErr) ? FormatError(rErr)
+            : TryGetString(root, "message", out var msg) && !string.IsNullOrWhiteSpace(msg) ? msg : null;
 
-            if (TryGetNonNullProperty(root, "incomplete_details", out var details) &&
-                TryGetStringProperty(details, "reason", out var reason) &&
-                !string.IsNullOrWhiteSpace(reason))
-                return reason;
-
-            return null;
-        }
-
-        private static string? TryGetErrorMessage(string json)
-        {
-            try
-            {
-                using var document = JsonDocument.Parse(json);
-                return TryGetErrorMessage(document.RootElement);
-            }
-            catch (JsonException)
-            {
-                return null;
-            }
-        }
-
-        private static string? TryGetErrorMessage(JsonElement root)
-        {
-            if (TryGetNonNullProperty(root, "error", out var error))
-                return FormatErrorElement(error);
-
-            if (TryGetNonNullProperty(root, "response", out var response) &&
-                TryGetNonNullProperty(response, "error", out var responseError))
-                return FormatErrorElement(responseError);
-
-            return TryGetStringProperty(root, "message", out var rootMessage) && !string.IsNullOrWhiteSpace(rootMessage)
-                ? rootMessage
-                : null;
-        }
-
-        private static string FormatErrorElement(JsonElement error)
-        {
-            if (error.ValueKind == JsonValueKind.String)
-                return error.GetString() ?? string.Empty;
-            if (error.ValueKind == JsonValueKind.Object &&
-                TryGetStringProperty(error, "message", out var message) &&
-                !string.IsNullOrWhiteSpace(message))
-                return message;
-            return error.ToString();
-        }
+        private static string FormatError(JsonElement err) =>
+            err.ValueKind == JsonValueKind.String ? err.GetString() ?? ""
+            : TryGetString(err, "message", out var msg) && !string.IsNullOrWhiteSpace(msg) ? msg : err.ToString();
 
         private sealed class ReasoningTextFilter
         {
             private const string OpenTag = "<think>";
             private const string CloseTag = "</think>";
-            private string pending = string.Empty;
+            private string pending = "";
             private bool inReasoning;
 
             public string Append(string value)
             {
                 if (value.Length == 0)
-                    return string.Empty;
+                    return "";
                 pending += value;
                 var visible = new StringBuilder();
-
                 while (pending.Length > 0)
                 {
                     if (inReasoning)
                     {
-                        int closeIndex = pending.IndexOf(CloseTag, StringComparison.Ordinal);
-                        if (closeIndex < 0)
+                        int close = pending.IndexOf(CloseTag, StringComparison.Ordinal);
+                        if (close < 0)
                         {
-                            pending = KeepTagPrefix(pending, CloseTag);
+                            int keep = PrefixLen(pending, CloseTag);
+                            pending = keep == 0 ? "" : pending[^keep..];
                             break;
                         }
-                        pending = pending[(closeIndex + CloseTag.Length)..];
+                        pending = pending[(close + CloseTag.Length)..];
                         inReasoning = false;
                         continue;
                     }
-
-                    int openIndex = pending.IndexOf(OpenTag, StringComparison.Ordinal);
-                    if (openIndex >= 0)
+                    int open = pending.IndexOf(OpenTag, StringComparison.Ordinal);
+                    if (open >= 0)
                     {
-                        visible.Append(pending[..openIndex]);
-                        pending = pending[(openIndex + OpenTag.Length)..];
+                        visible.Append(pending[..open]);
+                        pending = pending[(open + OpenTag.Length)..];
                         inReasoning = true;
                         continue;
                     }
-
-                    int possibleTagLength = TagPrefixLength(pending, OpenTag);
-                    if (possibleTagLength == pending.Length)
+                    int prefix = PrefixLen(pending, OpenTag);
+                    if (prefix == pending.Length)
                         break;
-                    int visibleLength = pending.Length - possibleTagLength;
-                    visible.Append(pending[..visibleLength]);
-                    pending = possibleTagLength == 0 ? string.Empty : pending[visibleLength..];
+                    int cut = pending.Length - prefix;
+                    visible.Append(pending[..cut]);
+                    pending = prefix == 0 ? "" : pending[cut..];
                     break;
                 }
-
                 return visible.ToString();
             }
 
             public string Flush()
             {
-                if (inReasoning)
-                {
-                    pending = string.Empty;
-                    return string.Empty;
-                }
-                string value = pending;
-                pending = string.Empty;
+                string value = inReasoning ? "" : pending;
+                pending = "";
                 return value;
             }
 
-            private static string KeepTagPrefix(string value, string tag)
+            private static int PrefixLen(string value, string tag)
             {
-                int length = TagPrefixLength(value, tag);
-                return length == 0 ? string.Empty : value[^length..];
-            }
-
-            private static int TagPrefixLength(string value, string tag)
-            {
-                int maximum = Math.Min(value.Length, tag.Length - 1);
-                for (int length = maximum; length > 0; length--)
+                for (int len = Math.Min(value.Length, tag.Length - 1); len > 0; len--)
                 {
-                    if (value.EndsWith(tag[..length], StringComparison.Ordinal))
-                        return length;
+                    if (value.EndsWith(tag[..len], StringComparison.Ordinal))
+                        return len;
                 }
                 return 0;
             }

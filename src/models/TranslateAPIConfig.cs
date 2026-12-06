@@ -64,8 +64,6 @@ namespace LiveCaptionsTranslator.models
 
     public class OllamaConfig : BaseLLMConfig
     {
-        public class Response { public Message? message { get; set; } }
-
         private string apiUrl = "http://localhost:11434";
         private int keepAlive = 600;
 
@@ -115,12 +113,6 @@ namespace LiveCaptionsTranslator.models
 
     public class YoudaoConfig : TranslateAPIConfig
     {
-        public class TranslationResult
-        {
-            public string? errorCode { get; set; }
-            public List<string>? translation { get; set; }
-        }
-
         [JsonIgnore]
         public new static Dictionary<string, string> SupportedLanguages =>
             MapLanguages(["zh-CHS", "zh-CHT", "en", "en", "ja", "ko", "fr", "th", "ru", "es", "pt", "tr", "ar"]);
@@ -136,8 +128,6 @@ namespace LiveCaptionsTranslator.models
 
     public class MTranServerConfig : TranslateAPIConfig
     {
-        public class Response { public string? result { get; set; } }
-
         [JsonIgnore]
         public new static Dictionary<string, string> SupportedLanguages =>
             MapLanguages(["zh", "zh", "en", "en", "ja", "ko", "fr", "th", "ru", "es", "pt", "tr", "ar"]);
@@ -153,13 +143,6 @@ namespace LiveCaptionsTranslator.models
 
     public class BaiduConfig : TranslateAPIConfig
     {
-        public class TransResult { public string? dst { get; set; } }
-        public class TranslationResult
-        {
-            public string? error_code { get; set; }
-            public List<TransResult>? trans_result { get; set; }
-        }
-
         [JsonIgnore]
         public new static Dictionary<string, string> SupportedLanguages =>
             MapLanguages(["zh", "cht", "en", "en", "jp", "kor", "fra", "th", "ru", "spa", "pt", "tr", "ara"]);
@@ -175,8 +158,6 @@ namespace LiveCaptionsTranslator.models
 
     public class LibreTranslateConfig : TranslateAPIConfig
     {
-        public class Response { public string? translatedText { get; set; } }
-
         [JsonIgnore]
         public new static Dictionary<string, string> SupportedLanguages =>
             MapLanguages(["zh", "zh", "en", "en", "ja", "ko", "fr", "th", "ru", "es", "pt", "tr", "ar"]);
