@@ -1,3 +1,4 @@
+using System.ComponentModel;
 using System.Globalization;
 using System.Windows;
 using System.Windows.Controls;
@@ -8,137 +9,92 @@ namespace LiveCaptionsTranslator
 {
     public class StrokeDecorator : Decorator
     {
+        private static readonly DependencyProperty[] TextBlockProps =
+        [
+            TextBlock.TextProperty, TextBlock.FontSizeProperty, TextBlock.FontWeightProperty,
+            TextBlock.FontStyleProperty, TextBlock.FontFamilyProperty, TextBlock.FontStretchProperty,
+            TextBlock.ForegroundProperty, TextBlock.TextAlignmentProperty, TextBlock.TextTrimmingProperty,
+            TextBlock.TextWrappingProperty
+        ];
+
+        private static readonly DependencyProperty[] RunProps =
+        [
+            Run.TextProperty, Run.ForegroundProperty, Run.FontSizeProperty, Run.FontWeightProperty,
+            Run.FontStyleProperty, Run.FontFamilyProperty, Run.FontStretchProperty, Run.TextDecorationsProperty
+        ];
+
         public static readonly DependencyProperty StrokeProperty = DependencyProperty.Register(
-            nameof(Stroke),
-            typeof(Brush),
-            typeof(StrokeDecorator),
+            nameof(Stroke), typeof(Brush), typeof(StrokeDecorator),
             new FrameworkPropertyMetadata(Brushes.Black, FrameworkPropertyMetadataOptions.AffectsRender));
 
         public static readonly DependencyProperty StrokeThicknessProperty = DependencyProperty.Register(
-            nameof(StrokeThickness),
-            typeof(double),
-            typeof(StrokeDecorator),
+            nameof(StrokeThickness), typeof(double), typeof(StrokeDecorator),
             new FrameworkPropertyMetadata(1.0, FrameworkPropertyMetadataOptions.AffectsRender));
 
-        public Brush Stroke
-        {
-            get => (Brush)GetValue(StrokeProperty);
-            set => SetValue(StrokeProperty, value);
-        }
-
-        public double StrokeThickness
-        {
-            get => (double)GetValue(StrokeThicknessProperty);
-            set => SetValue(StrokeThicknessProperty, value);
-        }
+        public Brush Stroke { get => (Brush)GetValue(StrokeProperty); set => SetValue(StrokeProperty, value); }
+        public double StrokeThickness { get => (double)GetValue(StrokeThicknessProperty); set => SetValue(StrokeThicknessProperty, value); }
 
         protected override void OnVisualChildrenChanged(DependencyObject visualAdded, DependencyObject visualRemoved)
         {
             base.OnVisualChildrenChanged(visualAdded, visualRemoved);
-
-            if (visualRemoved is TextBlock oldTextBlock)
-            {
-                UnregisterTextBlockListeners(oldTextBlock);
-                UnregisterRunListeners(oldTextBlock);
-            }
-
-            if (visualAdded is TextBlock newTextBlock)
-            {
-                RegisterTextBlockListeners(newTextBlock);
-                RegisterRunListeners(newTextBlock);
-            }
+            if (visualRemoved is TextBlock oldTb) SetListeners(oldTb, attach: false);
+            if (visualAdded is TextBlock newTb) SetListeners(newTb, attach: true);
         }
 
-        protected override void OnRender(DrawingContext drawingContext)
+        protected override void OnRender(DrawingContext dc)
         {
-            if (Child is not TextBlock textBlock)
+            if (Child is not TextBlock tb)
             {
-                base.OnRender(drawingContext);
+                base.OnRender(dc);
                 return;
             }
 
-            var pen = new Pen(Stroke, StrokeThickness)
+            var runs = tb.Inlines?.OfType<Run>().ToList();
+            bool hasInlines = runs is { Count: > 0 };
+            string text = hasInlines ? string.Concat(runs!.Select(r => r.Text ?? "")) : tb.Text ?? "";
+            var typeface = new Typeface(tb.FontFamily, tb.FontStyle, tb.FontWeight, tb.FontStretch);
+            var ft = new FormattedText(text, CultureInfo.CurrentUICulture, tb.FlowDirection, typeface,
+                tb.FontSize, tb.Foreground, VisualTreeHelper.GetDpi(this).PixelsPerDip)
             {
-                DashCap = PenLineCap.Round,
-                EndLineCap = PenLineCap.Round,
-                LineJoin = PenLineJoin.Round,
-                StartLineCap = PenLineCap.Round
+                TextAlignment = tb.TextAlignment,
+                Trimming = tb.TextTrimming,
+                MaxTextWidth = tb.ActualWidth > 0 ? tb.ActualWidth : double.MaxValue,
+                MaxTextHeight = tb.ActualHeight > 0 ? tb.ActualHeight : double.MaxValue
             };
 
-            var typeface = new Typeface(
-                textBlock.FontFamily, textBlock.FontStyle, textBlock.FontWeight, textBlock.FontStretch);
-            if (textBlock.Inlines != null && textBlock.Inlines.Count > 0)
+            if (hasInlines)
             {
-                // Inlines, process each Run
-                var formattedText = new FormattedText(
-                    string.Concat(textBlock.Inlines.OfType<Run>().Select(r => r.Text ?? string.Empty)),
-                    CultureInfo.CurrentUICulture,
-                    textBlock.FlowDirection,
-                    typeface,
-                    textBlock.FontSize,
-                    textBlock.Foreground,
-                    VisualTreeHelper.GetDpi(this).PixelsPerDip);
-
-                formattedText.TextAlignment = textBlock.TextAlignment;
-                formattedText.Trimming = textBlock.TextTrimming;
-                formattedText.MaxTextWidth = textBlock.ActualWidth > 0 ? textBlock.ActualWidth : double.MaxValue;
-                formattedText.MaxTextHeight = textBlock.ActualHeight > 0 ? textBlock.ActualHeight : double.MaxValue;
-
                 int pos = 0;
-                foreach (var run in textBlock.Inlines.OfType<Run>())
+                foreach (var run in runs!)
                 {
-                    int len = (run.Text ?? string.Empty).Length;
-                    if (len == 0)
-                        continue;
-                    formattedText.SetFontFamily(run.FontFamily ?? textBlock.FontFamily, pos, len);
-                    formattedText.SetFontSize(GetValue(run, Run.FontSizeProperty, textBlock.FontSize), pos, len);
-                    formattedText.SetFontWeight(GetValue(run, Run.FontWeightProperty, textBlock.FontWeight), pos, len);
-                    formattedText.SetFontStyle(GetValue(run, Run.FontStyleProperty, textBlock.FontStyle), pos, len);
-                    formattedText.SetFontStretch(GetValue(run, Run.FontStretchProperty, textBlock.FontStretch), pos,
-                        len);
-                    formattedText.SetForegroundBrush(run.Foreground ?? textBlock.Foreground, pos, len);
+                    int len = (run.Text ?? "").Length;
+                    if (len == 0) continue;
+                    ft.SetFontFamily(run.FontFamily ?? tb.FontFamily, pos, len);
+                    ft.SetFontSize(LocalOr(run, Run.FontSizeProperty, tb.FontSize), pos, len);
+                    ft.SetFontWeight(LocalOr(run, Run.FontWeightProperty, tb.FontWeight), pos, len);
+                    ft.SetFontStyle(LocalOr(run, Run.FontStyleProperty, tb.FontStyle), pos, len);
+                    ft.SetFontStretch(LocalOr(run, Run.FontStretchProperty, tb.FontStretch), pos, len);
+                    ft.SetForegroundBrush(run.Foreground ?? tb.Foreground, pos, len);
                     pos += len;
                 }
-
-                var geometry = formattedText.BuildGeometry(new Point(0, 0));
-                drawingContext.DrawGeometry(null, pen, geometry);
-                drawingContext.DrawText(formattedText, new Point(0, 0));
             }
-            else
+            else if (tb.TextWrapping == TextWrapping.NoWrap)
+                ft.MaxLineCount = 1;
+
+            var pen = new Pen(Stroke, StrokeThickness)
             {
-                // No Inlines, process the TextBlock
-                var formattedText = new FormattedText(
-                    textBlock.Text ?? string.Empty,
-                    CultureInfo.CurrentUICulture,
-                    textBlock.FlowDirection,
-                    typeface,
-                    textBlock.FontSize,
-                    textBlock.Foreground,
-                    VisualTreeHelper.GetDpi(this).PixelsPerDip);
-
-                formattedText.TextAlignment = textBlock.TextAlignment;
-                formattedText.Trimming = textBlock.TextTrimming;
-                formattedText.MaxTextWidth = textBlock.ActualWidth > 0 ? textBlock.ActualWidth : double.MaxValue;
-                formattedText.MaxTextHeight = textBlock.ActualHeight > 0 ? textBlock.ActualHeight : double.MaxValue;
-
-                if (textBlock.TextWrapping == TextWrapping.NoWrap)
-                    formattedText.MaxLineCount = 1;
-
-                var geometry = formattedText.BuildGeometry(new Point(0, 0));
-                drawingContext.DrawGeometry(null, pen, geometry);
-                drawingContext.DrawText(formattedText, new Point(0, 0));
-            }
+                DashCap = PenLineCap.Round, EndLineCap = PenLineCap.Round,
+                LineJoin = PenLineJoin.Round, StartLineCap = PenLineCap.Round
+            };
+            dc.DrawGeometry(null, pen, ft.BuildGeometry(new Point(0, 0)));
+            dc.DrawText(ft, new Point(0, 0));
         }
 
         protected override Size MeasureOverride(Size constraint)
         {
-            if (Child != null)
-            {
-                Child.Measure(constraint);
-                return Child.DesiredSize;
-            }
-
-            return base.MeasureOverride(constraint);
+            if (Child == null) return base.MeasureOverride(constraint);
+            Child.Measure(constraint);
+            return Child.DesiredSize;
         }
 
         protected override Size ArrangeOverride(Size arrangeSize)
@@ -148,95 +104,33 @@ namespace LiveCaptionsTranslator
                 Child.Opacity = 0;
                 Child.Arrange(new Rect(arrangeSize));
             }
-
             return arrangeSize;
         }
 
-        private void RegisterTextBlockListeners(TextBlock textBlock)
+        private void SetListeners(TextBlock tb, bool attach)
         {
-            RegisterPropertyListener(textBlock, TextBlock.TextProperty);
-            RegisterPropertyListener(textBlock, TextBlock.FontSizeProperty);
-            RegisterPropertyListener(textBlock, TextBlock.FontWeightProperty);
-            RegisterPropertyListener(textBlock, TextBlock.FontStyleProperty);
-            RegisterPropertyListener(textBlock, TextBlock.FontFamilyProperty);
-            RegisterPropertyListener(textBlock, TextBlock.FontStretchProperty);
-            RegisterPropertyListener(textBlock, TextBlock.ForegroundProperty);
-            RegisterPropertyListener(textBlock, TextBlock.TextAlignmentProperty);
-            RegisterPropertyListener(textBlock, TextBlock.TextTrimmingProperty);
-            RegisterPropertyListener(textBlock, TextBlock.TextWrappingProperty);
-        }
-
-        private void UnregisterTextBlockListeners(TextBlock textBlock)
-        {
-            UnregisterPropertyListener(textBlock, TextBlock.TextProperty);
-            UnregisterPropertyListener(textBlock, TextBlock.FontSizeProperty);
-            UnregisterPropertyListener(textBlock, TextBlock.FontWeightProperty);
-            UnregisterPropertyListener(textBlock, TextBlock.FontStyleProperty);
-            UnregisterPropertyListener(textBlock, TextBlock.FontFamilyProperty);
-            UnregisterPropertyListener(textBlock, TextBlock.FontStretchProperty);
-            UnregisterPropertyListener(textBlock, TextBlock.ForegroundProperty);
-            UnregisterPropertyListener(textBlock, TextBlock.TextAlignmentProperty);
-            UnregisterPropertyListener(textBlock, TextBlock.TextTrimmingProperty);
-            UnregisterPropertyListener(textBlock, TextBlock.TextWrappingProperty);
-        }
-
-        private void RegisterRunListeners(TextBlock textBlock)
-        {
-            if (textBlock.Inlines == null)
-                return;
-            foreach (var run in textBlock.Inlines.OfType<Run>())
+            UpdateProps(tb, TextBlockProps, attach);
+            if (tb.Inlines != null)
             {
-                RegisterPropertyListener(run, Run.TextProperty);
-                RegisterPropertyListener(run, Run.ForegroundProperty);
-                RegisterPropertyListener(run, Run.FontSizeProperty);
-                RegisterPropertyListener(run, Run.FontWeightProperty);
-                RegisterPropertyListener(run, Run.FontStyleProperty);
-                RegisterPropertyListener(run, Run.FontFamilyProperty);
-                RegisterPropertyListener(run, Run.FontStretchProperty);
-                RegisterPropertyListener(run, Run.TextDecorationsProperty);
+                foreach (var run in tb.Inlines.OfType<Run>())
+                    UpdateProps(run, RunProps, attach);
             }
         }
 
-        private void UnregisterRunListeners(TextBlock textBlock)
+        private void UpdateProps(DependencyObject obj, DependencyProperty[] props, bool attach)
         {
-            if (textBlock.Inlines == null)
-                return;
-            foreach (var run in textBlock.Inlines.OfType<Run>())
+            var type = obj.GetType();
+            foreach (var prop in props)
             {
-                UnregisterPropertyListener(run, Run.TextProperty);
-                UnregisterPropertyListener(run, Run.ForegroundProperty);
-                UnregisterPropertyListener(run, Run.FontSizeProperty);
-                UnregisterPropertyListener(run, Run.FontWeightProperty);
-                UnregisterPropertyListener(run, Run.FontStyleProperty);
-                UnregisterPropertyListener(run, Run.FontFamilyProperty);
-                UnregisterPropertyListener(run, Run.FontStretchProperty);
-                UnregisterPropertyListener(run, Run.TextDecorationsProperty);
+                var d = DependencyPropertyDescriptor.FromProperty(prop, type);
+                if (attach) d?.AddValueChanged(obj, OnPropertyChanged);
+                else d?.RemoveValueChanged(obj, OnPropertyChanged);
             }
         }
 
-        private void RegisterPropertyListener(DependencyObject obj, DependencyProperty property)
-        {
-            var descriptor = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(
-                property, obj.GetType());
-            descriptor?.AddValueChanged(obj, OnTextBlockPropertyChanged);
-        }
+        private void OnPropertyChanged(object? sender, EventArgs e) => InvalidateVisual();
 
-        private void UnregisterPropertyListener(DependencyObject obj, DependencyProperty property)
-        {
-            var descriptor = System.ComponentModel.DependencyPropertyDescriptor.FromProperty(
-                property, obj.GetType());
-            descriptor?.RemoveValueChanged(obj, OnTextBlockPropertyChanged);
-        }
-
-        private void OnTextBlockPropertyChanged(object sender, EventArgs e)
-        {
-            InvalidateVisual();
-        }
-
-        private static T GetValue<T>(DependencyObject obj, DependencyProperty property, T fallback)
-        {
-            return obj.ReadLocalValue(property) != DependencyProperty.UnsetValue ?
-                (T)obj.GetValue(property) : fallback;
-        }
+        private static T LocalOr<T>(DependencyObject obj, DependencyProperty prop, T fallback) =>
+            obj.ReadLocalValue(prop) != DependencyProperty.UnsetValue ? (T)obj.GetValue(prop) : fallback;
     }
 }

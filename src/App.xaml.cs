@@ -1,5 +1,4 @@
 ﻿using System.Windows;
-
 using LiveCaptionsTranslator.utils;
 
 namespace LiveCaptionsTranslator
@@ -10,11 +9,10 @@ namespace LiveCaptionsTranslator
         {
             AppDomain.CurrentDomain.ProcessExit += OnProcessExit;
             Translator.Setting?.Save();
-
-            Task.Run(() => Translator.SyncLoop());
+            Task.Run(Translator.SyncLoop);
         }
 
-        private static void OnProcessExit(object sender, EventArgs e)
+        private static void OnProcessExit(object? sender, EventArgs e)
         {
             Translator.Shutdown();
             if (Translator.Window != null)

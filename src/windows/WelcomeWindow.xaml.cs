@@ -1,8 +1,8 @@
-using System.Windows;
 using System.Diagnostics;
+using System.Windows;
 using System.Windows.Navigation;
-using Wpf.Ui.Controls;
 using Wpf.Ui.Appearance;
+using Wpf.Ui.Controls;
 
 namespace LiveCaptionsTranslator
 {
@@ -12,21 +12,10 @@ namespace LiveCaptionsTranslator
         {
             InitializeComponent();
             ApplicationThemeManager.ApplySystemTheme();
-
-            Loaded += (s, e) =>
-            {
-                SystemThemeWatcher.Watch(
-                    this,
-                    WindowBackdropType.Mica,
-                    true
-                );
-            };
+            Loaded += (_, _) => SystemThemeWatcher.Watch(this, WindowBackdropType.Mica, true);
         }
 
-        private void CloseButton_Click(object sender, RoutedEventArgs e)
-        {
-            Close();
-        }
+        private void CloseButton_Click(object sender, RoutedEventArgs e) => Close();
 
         private void Hyperlink_RequestNavigate(object sender, RequestNavigateEventArgs e)
         {
@@ -35,4 +24,3 @@ namespace LiveCaptionsTranslator
         }
     }
 }
-

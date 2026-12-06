@@ -1,60 +1,39 @@
-﻿using Wpf.Ui.Controls;
+﻿using System.Windows.Controls;
+using Wpf.Ui.Controls;
 
 namespace LiveCaptionsTranslator
 {
-    class SnackbarHost
+    internal static class SnackbarHost
     {
-        public static Snackbar? mainSnackbar;
-        public static MainWindow? mainWindow = (MainWindow)App.Current.MainWindow;
+        private static Snackbar? mainSnackbar;
 
-        public static void Show(string title = "", string message = "", SnackbarType type = SnackbarType.Info,
-                                int width = 500, int timeout = 1, bool closeButton = false)
+        public static void Show(
+            string title = "", string message = "", SnackbarType type = SnackbarType.Info,
+            int width = 500, int timeout = 1, bool closeButton = false)
         {
-            ControlAppearance appearance;
-            SymbolIcon icon;
-            Snackbar? snackbar;
+            var presenter = (App.Current?.MainWindow as MainWindow)?.snackbarHost;
+            if (presenter == null)
+                return;
 
-            switch (type)
+            var (appearance, symbol) = type switch
             {
-                case SnackbarType.Warning:
-                    appearance = ControlAppearance.Caution;
-                    icon = new SymbolIcon(SymbolRegular.Alert24);
-                    break;
-                case SnackbarType.Error:
-                    appearance = ControlAppearance.Danger;
-                    icon = new SymbolIcon(SymbolRegular.DismissCircle24);
-                    break;
-                case SnackbarType.Success:
-                    appearance = ControlAppearance.Success;
-                    icon = new SymbolIcon(SymbolRegular.CheckmarkCircle24);
-                    break;
-                default:
-                    appearance = ControlAppearance.Secondary;
-                    icon = new SymbolIcon(SymbolRegular.Info24);
-                    break;
-            }
+                SnackbarType.Warning => (ControlAppearance.Caution, SymbolRegular.Alert24),
+                SnackbarType.Error => (ControlAppearance.Danger, SymbolRegular.DismissCircle24),
+                SnackbarType.Success => (ControlAppearance.Success, SymbolRegular.CheckmarkCircle24),
+                _ => (ControlAppearance.Secondary, SymbolRegular.Info24)
+            };
 
-            mainSnackbar ??= new Snackbar(mainWindow?.snackbarHost);
-            snackbar = mainSnackbar;
-
-            snackbar.SetCurrentValue(Snackbar.TitleProperty, title);
-            snackbar.SetCurrentValue(System.Windows.Controls.ContentControl.ContentProperty, message);
-            snackbar.SetCurrentValue(Snackbar.AppearanceProperty, appearance);
-            snackbar.SetCurrentValue(Snackbar.IconProperty, icon);
-            snackbar.SetCurrentValue(Snackbar.TimeoutProperty, TimeSpan.FromSeconds(timeout));
-
-            snackbar.MinWidth = width;
-            snackbar.IsCloseButtonEnabled = closeButton;
-
-            snackbar.Show(true);
+            mainSnackbar ??= new Snackbar(presenter);
+            mainSnackbar.SetCurrentValue(Snackbar.TitleProperty, title);
+            mainSnackbar.SetCurrentValue(ContentControl.ContentProperty, message);
+            mainSnackbar.SetCurrentValue(Snackbar.AppearanceProperty, appearance);
+            mainSnackbar.SetCurrentValue(Snackbar.IconProperty, new SymbolIcon(symbol));
+            mainSnackbar.SetCurrentValue(Snackbar.TimeoutProperty, TimeSpan.FromSeconds(timeout));
+            mainSnackbar.MinWidth = width;
+            mainSnackbar.IsCloseButtonEnabled = closeButton;
+            mainSnackbar.Show(true);
         }
     }
 
-    public enum SnackbarType
-    {
-        Warning,
-        Error,
-        Success,
-        Info
-    }
+    public enum SnackbarType { Warning, Error, Success, Info }
 }
