@@ -30,6 +30,7 @@ namespace LiveCaptionsTranslator
             {ColorEnum.Black, Brushes.Black},
         };
         private CaptionVisible onlyMode = CaptionVisible.Both;
+        private int lastAppliedFontSize = -1;
 
         public CaptionVisible OnlyMode
         {
@@ -142,7 +143,8 @@ namespace LiveCaptionsTranslator
 
         private void TranslatedChanged(object sender, PropertyChangedEventArgs e)
         {
-            ApplyFontSize();
+            if (lastAppliedFontSize != Translator.Setting.OverlayWindow.FontSize)
+                ApplyFontSize();
         }
 
         private void Window_MouseEnter(object sender, MouseEventArgs e)
@@ -337,9 +339,11 @@ namespace LiveCaptionsTranslator
 
         public void ApplyFontSize()
         {
+            int targetFontSize = Translator.Setting.OverlayWindow.FontSize;
+            lastAppliedFontSize = targetFontSize;
             Dispatcher.BeginInvoke(new Action(() =>
             {
-                OriginalCaption.FontSize = Translator.Setting.OverlayWindow.FontSize;
+                OriginalCaption.FontSize = targetFontSize;
                 TranslatedCaption.FontSize = (int)(OriginalCaption.FontSize * 1.25);
             }), DispatcherPriority.Background);
         }

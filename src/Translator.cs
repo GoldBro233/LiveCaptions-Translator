@@ -1,9 +1,8 @@
 ﻿using System.IO;
-using System.Text;
+using System.Threading.Channels;
 using System.Windows;
 using System.Windows.Automation;
 
-using LiveCaptionsTranslator.apis;
 using LiveCaptionsTranslator.models;
 using LiveCaptionsTranslator.utils;
 
@@ -12,12 +11,22 @@ namespace LiveCaptionsTranslator
     public static class Translator
     {
         private static readonly object stateLock = new();
+        private static readonly object uiDisplayLock = new();
         private static readonly CaptionSentenceTracker sentenceTracker = new();
         private static readonly TranslationTaskQueue translationTaskQueue = new();
         private static readonly SemaphoreSlim historyLock = new(1, 1);
         private static readonly CancellationTokenSource lifetime = new();
+        private static readonly Channel<TranslationTaskUpdate> updateChannel =
+            Channel.CreateUnbounded<TranslationTaskUpdate>(new UnboundedChannelOptions
+            {
+                SingleReader = true,
+                SingleWriter = false
+            });
+
         private static readonly Dictionary<long, PendingCaption> pending = new();
+        private static readonly Dictionary<long, TrackedSentenceState> trackedSentences = new();
         private static readonly Dictionary<long, int> latestRevisions = new();
+        private static readonly HashSet<long> committedSentences = new();
 
         private static AutomationElement? window;
         private static Caption? caption;
@@ -28,8 +37,14 @@ namespace LiveCaptionsTranslator
         private static bool logOnlyFlag;
         private static bool initialized;
 
-        private static readonly TimeSpan TranslationThrottle = TimeSpan.FromMilliseconds(300);
+        private static long uiDisplayGeneration;
+        private static PendingDisplayUpdate? pendingUiDisplay;
+        private static DateTimeOffset lastUiFlushUtc = DateTimeOffset.MinValue;
+        private static bool uiFlushScheduled;
+
         private static readonly TimeSpan TranslationMaxWait = TimeSpan.FromMilliseconds(1200);
+        private static readonly TimeSpan PauseFinalizeDelay = TimeSpan.FromMilliseconds(1500);
+        private static readonly TimeSpan UiFlushInterval = TimeSpan.FromMilliseconds(45);
 
         public static AutomationElement? Window
         {
@@ -66,7 +81,14 @@ namespace LiveCaptionsTranslator
 
             caption = Caption.GetInstance();
             setting = Setting.Load();
+            setting.ActiveChangeHandler = affectsTranslation =>
+            {
+                setting.Save();
+                if (affectsTranslation)
+                    ConfigurationChanged();
+            };
             translationTaskQueue.Updated += OnTranslationUpdated;
+            _ = Task.Run(ProcessUpdatesLoopAsync);
             initialized = true;
         }
 
@@ -117,6 +139,7 @@ namespace LiveCaptionsTranslator
                     continue;
                 }
 
+                var now = DateTimeOffset.UtcNow;
                 var latest = snapshot.Sentences[^1];
                 bool sentenceChanged;
                 lock (stateLock)
@@ -124,15 +147,18 @@ namespace LiveCaptionsTranslator
                     sentenceChanged = currentSentenceId != latest.Id;
                     currentSentenceId = latest.Id;
                 }
+                if (sentenceChanged)
+                    InvalidatePendingUiDisplay();
                 UpdateOriginalDisplay(snapshot, latest, sentenceChanged);
 
                 foreach (var sentence in snapshot.Sentences)
                 {
                     if (!sentence.Changed)
                         continue;
-                    ScheduleSentence(sentence);
+                    ScheduleSentence(sentence, now);
                 }
 
+                PromotePausedSentence(now);
                 TrySubmitNext();
                 Wait(25);
             }
@@ -150,37 +176,117 @@ namespace LiveCaptionsTranslator
         public static void Shutdown()
         {
             lifetime.Cancel();
+            updateChannel.Writer.TryComplete();
             translationTaskQueue.CancelAll();
             BeginNewSession(clearContexts: false, resetTracker: true);
         }
 
-        private static void ScheduleSentence(CaptionSentence sentence)
+        private static TimeSpan GetTranslationThrottle()
+        {
+            int interval = Setting.MaxSyncInterval;
+            int milliseconds = Math.Clamp(interval * 100, 100, 1000);
+            return TimeSpan.FromMilliseconds(milliseconds);
+        }
+
+        private static void ScheduleSentence(CaptionSentence sentence, DateTimeOffset now)
         {
             lock (stateLock)
             {
                 latestRevisions[sentence.Id] = sentence.Revision;
-                pending[sentence.Id] = new PendingCaption(
+                trackedSentences[sentence.Id] = new TrackedSentenceState(
                     sentence.Id,
                     sentence.Revision,
                     sentence.Text,
-                    sentence.IsFinal,
-                    DateTimeOffset.UtcNow,
-                    pending.TryGetValue(sentence.Id, out var previous) ? previous.LastSubmitted : null);
-            }
+                    sentence.IsFinal);
 
-            TrySubmitNext();
+                if (pending.TryGetValue(sentence.Id, out var existing))
+                {
+                    bool textOrRevisionChanged = existing.Revision != sentence.Revision ||
+                        !string.Equals(existing.Text, sentence.Text, StringComparison.Ordinal);
+                    if (textOrRevisionChanged)
+                    {
+                        existing.Revision = sentence.Revision;
+                        existing.Text = sentence.Text;
+                        existing.LastChangedAt = now;
+                        existing.FirstUnsentChangeAt ??= now;
+                    }
+                    if (sentence.IsFinal && !existing.IsFinal)
+                    {
+                        existing.IsFinal = true;
+                        existing.FirstUnsentChangeAt ??= now;
+                    }
+                }
+                else
+                {
+                    pending[sentence.Id] = new PendingCaption(
+                        sentence.Id,
+                        sentence.Revision,
+                        sentence.Text,
+                        sentence.IsFinal,
+                        now);
+                }
+            }
+        }
+
+        private static void PromotePausedSentence(DateTimeOffset now)
+        {
+            lock (stateLock)
+            {
+                if (!currentSentenceId.HasValue ||
+                    !pending.TryGetValue(currentSentenceId.Value, out var item) ||
+                    item.IsFinal)
+                    return;
+
+                if (now - item.LastChangedAt < PauseFinalizeDelay)
+                    return;
+
+                item.IsFinal = true;
+                item.FirstUnsentChangeAt ??= now;
+                if (trackedSentences.TryGetValue(item.SentenceId, out var tracked))
+                    trackedSentences[item.SentenceId] = tracked with { IsFinal = true };
+            }
         }
 
         private static void TrySubmitNext()
         {
             TranslationRequest? request = null;
+            (Guid SessionId, long SentenceId)? sentenceToCancel = null;
+
             lock (stateLock)
             {
+                var now = DateTimeOffset.UtcNow;
+                var throttle = GetTranslationThrottle();
+
+                var readyCandidate = pending.Values
+                    .Where(item => IsReadyToSubmit(item, now, throttle))
+                    .OrderBy(item => item.SentenceId)
+                    .FirstOrDefault();
+
                 if (activeRequest != null)
                 {
-                    if (pending.TryGetValue(activeRequest.SentenceId, out var revision) &&
-                        revision.Revision > activeRequest.Revision)
+                    bool sameSentenceSuperseded =
+                        pending.TryGetValue(activeRequest.SentenceId, out var currentPending) &&
+                        (currentPending.Revision > activeRequest.Revision ||
+                         currentPending.ContextInvalidated ||
+                         (currentPending.IsFinal && !activeRequest.IsFinal));
+
+                    bool earlierSentenceNeedsContextFirst =
+                        Setting.ContextAware &&
+                        readyCandidate != null &&
+                        readyCandidate.SentenceId < activeRequest.SentenceId;
+
+                    if (sameSentenceSuperseded)
                     {
+                        if (readyCandidate == null || readyCandidate.SentenceId != activeRequest.SentenceId)
+                            return;
+                        sentenceToCancel = (activeRequest.SessionId, activeRequest.SentenceId);
+                        activeRequest = null;
+                    }
+                    else if (earlierSentenceNeedsContextFirst)
+                    {
+                        sentenceToCancel = (activeRequest.SessionId, activeRequest.SentenceId);
+                        if (pending.TryGetValue(activeRequest.SentenceId, out var activePending))
+                            activePending.ContextInvalidated = true;
                         activeRequest = null;
                     }
                     else
@@ -189,20 +295,20 @@ namespace LiveCaptionsTranslator
                     }
                 }
 
-                var now = DateTimeOffset.UtcNow;
-                var candidate = pending.Values
-                    .Where(item => item.IsFinal ||
-                        now - item.LastChanged >= TranslationMaxWait ||
-                        item.LastSubmitted == null || now - item.LastSubmitted >= TranslationThrottle)
-                    .OrderBy(item => item.SentenceId)
-                    .FirstOrDefault();
-                if (candidate == null)
+                if (readyCandidate == null)
                     return;
 
-                request = CreateRequest(candidate);
-                candidate.LastSubmitted = now;
+                request = CreateRequest(readyCandidate);
+                readyCandidate.LastSubmittedAt = now;
+                readyCandidate.SubmittedRevision = readyCandidate.Revision;
+                readyCandidate.SubmittedAsFinal = readyCandidate.IsFinal;
+                readyCandidate.ContextInvalidated = false;
+                readyCandidate.FirstUnsentChangeAt = null;
                 activeRequest = request;
             }
+
+            if (sentenceToCancel.HasValue)
+                translationTaskQueue.CancelSentence(sentenceToCancel.Value.SessionId, sentenceToCancel.Value.SentenceId);
 
             if (request == null)
                 return;
@@ -212,10 +318,32 @@ namespace LiveCaptionsTranslator
                 translationTaskQueue.Enqueue(request);
         }
 
+        private static bool NeedsSubmission(PendingCaption item)
+        {
+            return item.ContextInvalidated ||
+                item.SubmittedRevision < item.Revision ||
+                (item.IsFinal && !item.SubmittedAsFinal);
+        }
+
+        private static bool IsReadyToSubmit(PendingCaption item, DateTimeOffset now, TimeSpan throttle)
+        {
+            if (!NeedsSubmission(item))
+                return false;
+            if (item.IsFinal)
+                return true;
+            if (item.LastSubmittedAt == null)
+                return true;
+            if (now - item.LastSubmittedAt.Value >= throttle)
+                return true;
+            if (item.FirstUnsentChangeAt.HasValue && now - item.FirstUnsentChangeAt.Value >= TranslationMaxWait)
+                return true;
+            return false;
+        }
+
         private static TranslationRequest CreateRequest(PendingCaption candidate)
         {
             var contexts = Setting.ContextAware
-                ? Caption.GetAwareContextSnapshot(Setting.NumContexts)
+                ? Caption.GetAwareContextSnapshot(Setting.NumContexts, sessionId, candidate.SentenceId)
                 : Array.Empty<TranslationContext>();
             return new TranslationRequest(
                 sessionId,
@@ -227,47 +355,118 @@ namespace LiveCaptionsTranslator
                 Setting.CreateTranslationSnapshot());
         }
 
-        private static async void OnTranslationUpdated(TranslationTaskUpdate update)
+        private static void OnTranslationUpdated(TranslationTaskUpdate update)
+        {
+            updateChannel.Writer.TryWrite(update);
+        }
+
+        private static async Task ProcessUpdatesLoopAsync()
+        {
+            try
+            {
+                await foreach (var update in updateChannel.Reader.ReadAllAsync(lifetime.Token))
+                {
+                    try
+                    {
+                        await HandleTranslationUpdateAsync(update);
+                    }
+                    catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        await RunOnUiAsync(() => SnackbarHost.Show(
+                            "[ERROR] Translation update failed.", ex.Message, SnackbarType.Error,
+                            timeout: 2, closeButton: true));
+                    }
+                }
+            }
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+            {
+            }
+        }
+
+        private static async Task HandleTranslationUpdateAsync(TranslationTaskUpdate update)
         {
             if (!IsCurrentRequest(update.Request))
                 return;
 
-            if (update.Kind == TranslationUpdateKind.Text || update.Kind == TranslationUpdateKind.Completed)
-            {
-                if (IsCurrentDisplayedSentence(update.Request))
-                    await UpdateTranslationDisplayAsync(update.Text);
-            }
-            else if (update.Kind is TranslationUpdateKind.Failed or TranslationUpdateKind.Incomplete)
+            if (update.Kind == TranslationUpdateKind.Text)
             {
                 if (IsCurrentDisplayedSentence(update.Request))
                 {
-                    string prefix = update.Kind == TranslationUpdateKind.Failed ? "[ERROR]" : "[WARNING]";
-                    await UpdateTranslationDisplayAsync($"{prefix} {update.Error ?? "Translation did not complete."}");
+                    ScheduleDisplayUpdate(new PendingDisplayUpdate(
+                        update.Request,
+                        update.Text,
+                        IsProvisional: true,
+                        IsError: false,
+                        ErrorPrefix: string.Empty,
+                        ElapsedMilliseconds: update.ElapsedMilliseconds));
                 }
+                return;
             }
 
             if (update.Kind == TranslationUpdateKind.Completed)
             {
+                if (IsCurrentDisplayedSentence(update.Request))
+                {
+                    await FlushDisplayUpdateImmediatelyAsync(new PendingDisplayUpdate(
+                        update.Request,
+                        update.Text,
+                        IsProvisional: false,
+                        IsError: false,
+                        ErrorPrefix: string.Empty,
+                        ElapsedMilliseconds: update.ElapsedMilliseconds));
+                }
+
+                bool wasContextRevision = false;
                 if (update.Request.IsFinal && !LogOnlyFlag && !string.IsNullOrWhiteSpace(update.Text))
-                    await CommitTranslationAsync(update.Request, update.Text);
+                    wasContextRevision = await CommitTranslationAsync(update.Request, update.Text);
+
                 FinishRequest(update.Request);
+                if (wasContextRevision)
+                    InvalidateDependentSentences(update.Request.SessionId, update.Request.SentenceId);
+                return;
             }
-            else if (update.Kind is TranslationUpdateKind.Failed or TranslationUpdateKind.Incomplete)
+
+            if (update.Kind is TranslationUpdateKind.Failed or TranslationUpdateKind.Incomplete)
             {
+                if (IsCurrentDisplayedSentence(update.Request))
+                {
+                    string prefix = update.Kind == TranslationUpdateKind.Failed ? "[ERROR]" : "[WARNING]";
+                    string message = StripPrefix(update.Error ?? "Translation did not complete.", prefix);
+                    await FlushDisplayUpdateImmediatelyAsync(new PendingDisplayUpdate(
+                        update.Request,
+                        $"{prefix} {message}",
+                        IsProvisional: false,
+                        IsError: true,
+                        ErrorPrefix: prefix,
+                        ElapsedMilliseconds: update.ElapsedMilliseconds));
+                }
+
                 FinishRequest(update.Request);
             }
         }
 
-        private static async Task CommitTranslationAsync(TranslationRequest request, string translatedText)
+        private static async Task<bool> CommitTranslationAsync(TranslationRequest request, string translatedText)
         {
             bool entered = false;
+            bool wasPreviouslyCommitted = false;
             try
             {
                 await historyLock.WaitAsync(lifetime.Token);
                 entered = true;
                 if (!IsCurrentRequest(request))
-                    return;
+                    return false;
+
                 var entry = await SQLiteHistoryLogger.UpsertTranslation(request, translatedText, lifetime.Token);
+                lock (stateLock)
+                {
+                    if (request.SessionId == sessionId)
+                        wasPreviouslyCommitted = !committedSentences.Add(request.SentenceId);
+                }
+
                 await RunOnUiAsync(() =>
                 {
                     if (IsCurrentRequest(request))
@@ -276,21 +475,91 @@ namespace LiveCaptionsTranslator
                         TranslationLogged?.Invoke();
                     }
                 });
+                return wasPreviouslyCommitted;
             }
             catch (OperationCanceledException)
             {
+                return false;
             }
             catch (Exception ex)
             {
                 await RunOnUiAsync(() => SnackbarHost.Show(
                     "[ERROR] Logging history failed.", ex.Message, SnackbarType.Error,
                     timeout: 2, closeButton: true));
+                return false;
             }
             finally
             {
                 if (entered)
                     historyLock.Release();
             }
+        }
+
+        private static void InvalidateDependentSentences(Guid targetSessionId, long revisedSentenceId)
+        {
+            if (!Setting.ContextAware)
+                return;
+
+            (Guid SessionId, long SentenceId)? sentenceToCancel = null;
+            bool invalidatedAny = false;
+            var now = DateTimeOffset.UtcNow;
+
+            lock (stateLock)
+            {
+                if (targetSessionId != sessionId)
+                    return;
+
+                if (activeRequest != null &&
+                    activeRequest.SessionId == targetSessionId &&
+                    activeRequest.SentenceId > revisedSentenceId)
+                {
+                    sentenceToCancel = (activeRequest.SessionId, activeRequest.SentenceId);
+                    activeRequest = null;
+                    invalidatedAny = true;
+                }
+
+                foreach (var item in pending.Values)
+                {
+                    if (item.SentenceId > revisedSentenceId && item.SubmittedRevision > 0)
+                    {
+                        item.ContextInvalidated = true;
+                        item.FirstUnsentChangeAt ??= now;
+                        invalidatedAny = true;
+                    }
+                }
+
+                int maxAffected = Math.Max(1, Setting.NumContexts);
+                foreach (var tracked in trackedSentences.Values
+                    .Where(item => item.SentenceId > revisedSentenceId)
+                    .OrderBy(item => item.SentenceId)
+                    .Take(maxAffected))
+                {
+                    if (pending.TryGetValue(tracked.SentenceId, out var existing))
+                    {
+                        existing.ContextInvalidated = true;
+                        existing.FirstUnsentChangeAt ??= now;
+                    }
+                    else
+                    {
+                        pending[tracked.SentenceId] = new PendingCaption(
+                            tracked.SentenceId,
+                            tracked.Revision,
+                            tracked.Text,
+                            tracked.IsFinal,
+                            now)
+                        {
+                            ContextInvalidated = true
+                        };
+                    }
+                    invalidatedAny = true;
+                }
+            }
+
+            if (sentenceToCancel.HasValue)
+                translationTaskQueue.CancelSentence(sentenceToCancel.Value.SessionId, sentenceToCancel.Value.SentenceId);
+
+            if (invalidatedAny)
+                TrySubmitNext();
         }
 
         private static async Task CommitLogOnlyAsync(TranslationRequest request)
@@ -328,14 +597,21 @@ namespace LiveCaptionsTranslator
         {
             lock (stateLock)
             {
-                if (activeRequest?.SessionId != request.SessionId ||
-                    activeRequest.SentenceId != request.SentenceId ||
-                    activeRequest.Revision != request.Revision)
-                    return;
-                activeRequest = null;
-                if (request.IsFinal && pending.TryGetValue(request.SentenceId, out var item) &&
-                    item.Revision == request.Revision)
+                if (activeRequest?.SessionId == request.SessionId &&
+                    activeRequest.SentenceId == request.SentenceId &&
+                    activeRequest.Revision == request.Revision &&
+                    activeRequest.IsFinal == request.IsFinal)
+                {
+                    activeRequest = null;
+                }
+
+                if (request.IsFinal &&
+                    pending.TryGetValue(request.SentenceId, out var item) &&
+                    item.Revision == request.Revision &&
+                    !item.ContextInvalidated)
+                {
                     pending.Remove(request.SentenceId);
+                }
             }
             TrySubmitNext();
         }
@@ -369,6 +645,7 @@ namespace LiveCaptionsTranslator
                 Caption.OriginalCaption = latest.Text;
                 if (sentenceChanged)
                 {
+                    Caption.IsTranslationProvisional = false;
                     Caption.TranslatedCaption = string.Empty;
                     Caption.DisplayTranslatedCaption = string.Empty;
                     Caption.OverlayCurrentTranslation = string.Empty;
@@ -376,44 +653,176 @@ namespace LiveCaptionsTranslator
                 }
                 if (LogOnlyFlag)
                 {
+                    Caption.IsTranslationProvisional = false;
                     Caption.DisplayTranslatedCaption = "[Paused]";
                     Caption.OverlayNoticePrefix = "[Paused]";
                 }
             });
         }
 
-        private static async Task UpdateTranslationDisplayAsync(string translatedText)
+        private static void ScheduleDisplayUpdate(PendingDisplayUpdate display)
         {
+            long generation;
+            TimeSpan delay = TimeSpan.Zero;
+            bool shouldStartTimer = false;
+            bool flushNow = false;
+
+            lock (uiDisplayLock)
+            {
+                generation = uiDisplayGeneration;
+                pendingUiDisplay = display;
+                var elapsed = DateTimeOffset.UtcNow - lastUiFlushUtc;
+                if (!uiFlushScheduled && elapsed >= UiFlushInterval)
+                {
+                    flushNow = true;
+                }
+                else if (!uiFlushScheduled)
+                {
+                    uiFlushScheduled = true;
+                    shouldStartTimer = true;
+                    delay = UiFlushInterval - elapsed;
+                    if (delay < TimeSpan.FromMilliseconds(1))
+                        delay = TimeSpan.FromMilliseconds(1);
+                }
+                else
+                {
+                    delay = TimeSpan.Zero;
+                }
+            }
+
+            if (flushNow)
+            {
+                _ = FlushPendingDisplayAsync(generation);
+            }
+            else if (shouldStartTimer)
+            {
+                _ = FlushPendingDisplayAfterDelayAsync(generation, delay);
+            }
+        }
+
+        private static async Task FlushPendingDisplayAfterDelayAsync(long generation, TimeSpan delay)
+        {
+            try
+            {
+                await Task.Delay(delay, lifetime.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                lock (uiDisplayLock)
+                    uiFlushScheduled = false;
+                return;
+            }
+
+            await FlushPendingDisplayAsync(generation);
+        }
+
+        private static async Task FlushPendingDisplayAsync(long generation)
+        {
+            PendingDisplayUpdate? toRender;
+            lock (uiDisplayLock)
+            {
+                uiFlushScheduled = false;
+                if (generation != uiDisplayGeneration || pendingUiDisplay == null)
+                    return;
+                toRender = pendingUiDisplay;
+                pendingUiDisplay = null;
+                lastUiFlushUtc = DateTimeOffset.UtcNow;
+            }
+
+            await ApplyDisplayUpdateAsync(toRender);
+        }
+
+        private static async Task FlushDisplayUpdateImmediatelyAsync(PendingDisplayUpdate display)
+        {
+            lock (uiDisplayLock)
+            {
+                uiDisplayGeneration++;
+                pendingUiDisplay = null;
+                uiFlushScheduled = false;
+                lastUiFlushUtc = DateTimeOffset.UtcNow;
+            }
+
+            await ApplyDisplayUpdateAsync(display);
+        }
+
+        private static void InvalidatePendingUiDisplay()
+        {
+            lock (uiDisplayLock)
+            {
+                uiDisplayGeneration++;
+                pendingUiDisplay = null;
+                uiFlushScheduled = false;
+            }
+        }
+
+        private static async Task ApplyDisplayUpdateAsync(PendingDisplayUpdate display)
+        {
+            if (!IsCurrentRequest(display.Request) || !IsCurrentDisplayedSentence(display.Request))
+                return;
+
             await RunOnUiAsync(() =>
             {
-                if (string.IsNullOrWhiteSpace(translatedText))
+                if (!IsCurrentRequest(display.Request) || !IsCurrentDisplayedSentence(display.Request))
                     return;
-                Caption.TranslatedCaption = translatedText;
-                Caption.DisplayTranslatedCaption = TextUtil.ShortenDisplaySentence(
-                    translatedText, TextUtil.VERYLONG_THRESHOLD);
-                if (translatedText.Contains("[ERROR]", StringComparison.Ordinal) ||
-                    translatedText.Contains("[WARNING]", StringComparison.Ordinal))
+                if (string.IsNullOrWhiteSpace(display.Text))
+                    return;
+
+                Caption.IsTranslationProvisional = display.IsProvisional;
+                if (display.IsError)
                 {
+                    Caption.TranslatedCaption = display.Text;
+                    Caption.DisplayTranslatedCaption = TextUtil.ShortenDisplaySentence(
+                        display.Text, TextUtil.VERYLONG_THRESHOLD);
                     Caption.OverlayNoticePrefix = string.Empty;
-                    Caption.OverlayCurrentTranslation = translatedText;
+                    Caption.OverlayCurrentTranslation = display.Text;
                     return;
                 }
 
-                var match = RegexPatterns.NoticePrefixAndTranslation().Match(translatedText);
-                Caption.OverlayNoticePrefix = match.Groups[1].Value.Trim();
-                Caption.OverlayCurrentTranslation = match.Groups[2].Value.Trim();
+                string noticePrefix = BuildNoticePrefix(display);
+                string displayText = noticePrefix.Length > 0
+                    ? $"{noticePrefix} {display.Text}"
+                    : display.Text;
+
+                Caption.TranslatedCaption = display.Text;
+                Caption.DisplayTranslatedCaption = TextUtil.ShortenDisplaySentence(
+                    displayText, TextUtil.VERYLONG_THRESHOLD);
+                Caption.OverlayNoticePrefix = noticePrefix;
+                Caption.OverlayCurrentTranslation = display.Text;
             });
+        }
+
+        private static string BuildNoticePrefix(PendingDisplayUpdate display)
+        {
+            string latencyPrefix = Setting.MainWindow.LatencyShow && display.ElapsedMilliseconds > 0
+                ? $"[{display.ElapsedMilliseconds}ms]"
+                : string.Empty;
+
+            if (display.IsProvisional)
+                return latencyPrefix.Length > 0 ? $"{latencyPrefix} [...]" : "[...]";
+
+            return latencyPrefix;
+        }
+
+        private static string StripPrefix(string message, string prefix)
+        {
+            string trimmed = message.Trim();
+            while (trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                trimmed = trimmed[prefix.Length..].TrimStart();
+            return trimmed.Length > 0 ? trimmed : "Translation did not complete.";
         }
 
         private static void BeginNewSession(bool clearContexts, bool resetTracker)
         {
+            InvalidatePendingUiDisplay();
             lock (stateLock)
             {
                 sessionId = Guid.NewGuid();
                 currentSentenceId = null;
                 activeRequest = null;
                 pending.Clear();
+                trackedSentences.Clear();
                 latestRevisions.Clear();
+                committedSentences.Clear();
                 if (resetTracker)
                     sentenceTracker.Reset();
             }
@@ -422,6 +831,7 @@ namespace LiveCaptionsTranslator
                 UpdateCaption(Caption.ClearContexts);
             UpdateCaption(() =>
             {
+                Caption.IsTranslationProvisional = false;
                 Caption.OriginalCaption = string.Empty;
                 Caption.TranslatedCaption = string.Empty;
                 Caption.DisplayOriginalCaption = string.Empty;
@@ -466,29 +876,42 @@ namespace LiveCaptionsTranslator
             lifetime.Token.WaitHandle.WaitOne(milliseconds);
         }
 
+        private sealed record TrackedSentenceState(long SentenceId, int Revision, string Text, bool IsFinal);
+
+        private sealed record PendingDisplayUpdate(
+            TranslationRequest Request,
+            string Text,
+            bool IsProvisional,
+            bool IsError,
+            string ErrorPrefix,
+            long ElapsedMilliseconds);
+
         private sealed class PendingCaption
         {
             public long SentenceId { get; }
-            public int Revision { get; }
-            public string Text { get; }
-            public bool IsFinal { get; }
-            public DateTimeOffset LastChanged { get; }
-            public DateTimeOffset? LastSubmitted { get; set; }
+            public int Revision { get; set; }
+            public string Text { get; set; }
+            public bool IsFinal { get; set; }
+            public DateTimeOffset LastChangedAt { get; set; }
+            public DateTimeOffset? FirstUnsentChangeAt { get; set; }
+            public DateTimeOffset? LastSubmittedAt { get; set; }
+            public int SubmittedRevision { get; set; }
+            public bool SubmittedAsFinal { get; set; }
+            public bool ContextInvalidated { get; set; }
 
             public PendingCaption(
                 long sentenceId,
                 int revision,
                 string text,
                 bool isFinal,
-                DateTimeOffset lastChanged,
-                DateTimeOffset? lastSubmitted)
+                DateTimeOffset now)
             {
                 SentenceId = sentenceId;
                 Revision = revision;
                 Text = text;
                 IsFinal = isFinal;
-                LastChanged = lastChanged;
-                LastSubmitted = lastSubmitted;
+                LastChangedAt = now;
+                FirstUnsentChangeAt = now;
             }
         }
     }

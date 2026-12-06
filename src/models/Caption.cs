@@ -19,6 +19,7 @@ namespace LiveCaptionsTranslator.models
         private string overlayOriginalCaption = " ";
         private string overlayCurrentTranslation = " ";
         private string overlayNoticePrefix = " ";
+        private bool isTranslationProvisional;
 
         public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -84,6 +85,17 @@ namespace LiveCaptionsTranslator.models
                 OnPropertyChanged();
             }
         }
+        public bool IsTranslationProvisional
+        {
+            get => isTranslationProvisional;
+            set
+            {
+                if (isTranslationProvisional == value)
+                    return;
+                isTranslationProvisional = value;
+                OnPropertyChanged();
+            }
+        }
         public string OverlayPreviousTranslation =>
             GetPreviousText(Translator.Setting.DisplaySentences, TextType.Translation);
 
@@ -96,11 +108,32 @@ namespace LiveCaptionsTranslator.models
             return instance ??= new Caption();
         }
 
-        public IReadOnlyList<TranslationContext> GetAwareContextSnapshot(int count)
+        public IReadOnlyList<TranslationContext> GetAwareContextSnapshot(
+            int count,
+            Guid? sessionId = null,
+            long? beforeSentenceId = null)
         {
-            return GetPreviousContexts(count)
-                .Select(entry => new TranslationContext(entry.SourceText, entry.TranslatedText))
-                .ToArray();
+            if (count <= 0)
+                return Array.Empty<TranslationContext>();
+
+            lock (contextsLock)
+            {
+                IEnumerable<TranslationHistoryEntry> query = contexts
+                    .Where(entry => !string.Equals(entry.TranslatedText, "N/A", StringComparison.Ordinal) &&
+                                    !entry.TranslatedText.Contains("[ERROR]", StringComparison.Ordinal) &&
+                                    !entry.TranslatedText.Contains("[WARNING]", StringComparison.Ordinal));
+
+                if (sessionId.HasValue && beforeSentenceId.HasValue)
+                {
+                    query = query.Where(entry =>
+                        entry.SessionId != sessionId.Value || entry.SentenceId < beforeSentenceId.Value);
+                }
+
+                return query
+                    .TakeLast(count)
+                    .Select(entry => new TranslationContext(entry.SourceText, entry.TranslatedText))
+                    .ToArray();
+            }
         }
 
         public void UpsertContext(TranslationHistoryEntry entry)
@@ -112,9 +145,22 @@ namespace LiveCaptionsTranslator.models
                     ? items.FindIndex(item => item.SessionId == entry.SessionId && item.SentenceId == entry.SentenceId)
                     : -1;
                 if (index >= 0)
+                {
                     items[index] = entry;
+                }
+                else if (entry.SessionId.HasValue)
+                {
+                    int insertIndex = items.FindIndex(item =>
+                        item.SessionId == entry.SessionId && item.SentenceId > entry.SentenceId);
+                    if (insertIndex >= 0)
+                        items.Insert(insertIndex, entry);
+                    else
+                        items.Add(entry);
+                }
                 else
+                {
                     items.Add(entry);
+                }
 
                 while (items.Count > MAX_CONTEXTS)
                     items.RemoveAt(0);
