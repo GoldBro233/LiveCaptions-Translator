@@ -1,5 +1,3 @@
-using System.Text;
-
 using LiveCaptionsTranslator.utils;
 
 namespace LiveCaptionsTranslator.models
@@ -8,6 +6,7 @@ namespace LiveCaptionsTranslator.models
     {
         private readonly List<TrackedSentence> previous = new();
         private long nextId = 1;
+
         public void Reset()
         {
             previous.Clear();
@@ -23,32 +22,39 @@ namespace LiveCaptionsTranslator.models
                 return new CaptionSnapshot(Array.Empty<CaptionSentence>(), false);
             }
 
-            bool sourceReset = previous.Count > 0 && !HasAnchor(current);
+            bool sourceReset = false;
+            int shift = 0;
+            if (previous.Count > 0)
+            {
+                if (!TryFindAlignmentShift(current, out shift))
+                    sourceReset = true;
+            }
+
             var result = new List<CaptionSentence>(current.Count);
             var next = new List<TrackedSentence>(current.Count);
 
-            int shift = sourceReset ? int.MinValue : FindAlignmentShift(current);
             for (int currentIndex = 0; currentIndex < current.Count; currentIndex++)
             {
                 string currentText = current[currentIndex];
                 TrackedSentence? old = null;
-                if (!sourceReset)
+                if (!sourceReset && previous.Count > 0)
                 {
-                    int oldIndex = shift == int.MinValue ? currentIndex : currentIndex + shift;
+                    int oldIndex = currentIndex + shift;
                     if (oldIndex >= 0 && oldIndex < previous.Count)
                         old = previous[oldIndex];
                 }
 
-                long id = old?.Id ?? nextId++;
-                int revision = old == null ? 1 :
-                    string.Equals(old.Text, currentText, StringComparison.Ordinal) ? old.Revision : old.Revision + 1;
-                bool changed = old == null || !string.Equals(old.Text, currentText, StringComparison.Ordinal);
                 bool isFinal = currentIndex < current.Count - 1 ||
-                    currentText.Length > 0 && Array.IndexOf(TextUtil.PUNC_EOS, currentText[^1]) >= 0;
+                    (currentText.Length > 0 && Array.IndexOf(TextUtil.PUNC_EOS, currentText[^1]) >= 0);
+
+                long id = old?.Id ?? nextId++;
+                bool textChanged = old == null || !string.Equals(old.Text, currentText, StringComparison.Ordinal);
+                int revision = old == null ? 1 : (textChanged ? old.Revision + 1 : old.Revision);
+                bool changed = textChanged || old!.IsFinal != isFinal;
 
                 var sentence = new CaptionSentence(id, revision, currentText, isFinal, changed);
                 result.Add(sentence);
-                next.Add(new TrackedSentence(id, revision, currentText));
+                next.Add(new TrackedSentence(id, revision, currentText, isFinal));
             }
 
             previous.Clear();
@@ -56,35 +62,93 @@ namespace LiveCaptionsTranslator.models
             return new CaptionSnapshot(result, sourceReset);
         }
 
-        private bool HasAnchor(IReadOnlyList<string> current)
+        private bool TryFindAlignmentShift(IReadOnlyList<string> current, out int bestShift)
         {
-            return current.Any(currentText => previous.Any(old =>
-                string.Equals(old.Text, currentText, StringComparison.Ordinal)));
-        }
+            bestShift = 0;
+            int bestScore = 0;
 
-        private int FindAlignmentShift(IReadOnlyList<string> current)
-        {
-            int bestShift = 0;
-            int bestMatches = -1;
-            for (int shift = -previous.Count; shift < current.Count; shift++)
+            for (int shift = -current.Count + 1; shift < previous.Count; shift++)
             {
-                int matches = 0;
+                int score = 0;
                 for (int currentIndex = 0; currentIndex < current.Count; currentIndex++)
                 {
                     int oldIndex = currentIndex + shift;
-                    if (oldIndex >= 0 && oldIndex < previous.Count &&
-                        string.Equals(previous[oldIndex].Text, current[currentIndex], StringComparison.Ordinal))
-                        matches++;
+                    if (oldIndex < 0 || oldIndex >= previous.Count)
+                        continue;
+
+                    score += ScorePair(previous[oldIndex].Text, current[currentIndex]);
                 }
 
-                if (matches > bestMatches)
+                if (score <= 0)
+                    continue;
+
+                if (score > bestScore ||
+                    (score == bestScore && IsBetterTieBreak(shift, bestShift)))
                 {
-                    bestMatches = matches;
+                    bestScore = score;
                     bestShift = shift;
                 }
             }
 
-            return bestMatches > 0 ? bestShift : 0;
+            return bestScore > 0;
+        }
+
+        private static bool IsBetterTieBreak(int candidate, int currentBest)
+        {
+            if ((candidate >= 0) != (currentBest >= 0))
+                return candidate >= 0;
+            return Math.Abs(candidate) < Math.Abs(currentBest);
+        }
+
+        private static int ScorePair(string previousText, string currentText)
+        {
+            if (string.Equals(previousText, currentText, StringComparison.Ordinal))
+                return 1000;
+
+            string normalizedPrevious = NormalizeForMatch(previousText);
+            string normalizedCurrent = NormalizeForMatch(currentText);
+            if (normalizedPrevious.Length == 0 || normalizedCurrent.Length == 0)
+                return 0;
+
+            if (string.Equals(normalizedPrevious, normalizedCurrent, StringComparison.Ordinal))
+                return 500;
+
+            if (IsPrefixRelated(normalizedPrevious, normalizedCurrent) ||
+                IsPrefixRelated(normalizedCurrent, normalizedPrevious))
+            {
+                int shared = Math.Min(normalizedPrevious.Length, normalizedCurrent.Length);
+                int longest = Math.Max(normalizedPrevious.Length, normalizedCurrent.Length);
+                return 150 + (int)((double)shared / longest * 100);
+            }
+
+            double similarity = TextUtil.Similarity(normalizedPrevious, normalizedCurrent);
+            if (similarity >= TextUtil.SIM_THRESHOLD)
+                return 100 + (int)(similarity * 100);
+
+            return 0;
+        }
+
+        private static string NormalizeForMatch(string text)
+        {
+            return text.Trim().TrimEnd(TextUtil.PUNC_EOS).Trim().ToLowerInvariant();
+        }
+
+        private static bool IsPrefixRelated(string shorter, string longer)
+        {
+            if (shorter.Length > longer.Length || !longer.StartsWith(shorter, StringComparison.Ordinal))
+                return false;
+
+            if (shorter.Length == longer.Length)
+                return true;
+
+            if (shorter.Length == 1)
+                return TextUtil.isCJChar(shorter[0]) || char.IsWhiteSpace(longer[1]);
+
+            char nextChar = longer[shorter.Length];
+            if (TextUtil.isCJChar(shorter[^1]) || TextUtil.isCJChar(nextChar) || !char.IsLetterOrDigit(nextChar))
+                return true;
+
+            return shorter.Length >= 3;
         }
 
         private static List<string> Split(string text)
@@ -111,6 +175,6 @@ namespace LiveCaptionsTranslator.models
             return result;
         }
 
-        private sealed record TrackedSentence(long Id, int Revision, string Text);
+        private sealed record TrackedSentence(long Id, int Revision, string Text, bool IsFinal);
     }
 }
