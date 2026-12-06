@@ -171,6 +171,52 @@ public sealed class OpenAIStreamingTests
         Assert.Contains("max_output_tokens", incomplete.Error, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public void ResponsesAndChatContextFormattingOnlyWrapsTargetSentenceInMarkers()
+    {
+        var settings = new TranslationSettingsSnapshot(
+            "OpenAI",
+            0,
+            "zh-CN",
+            "Translate the sentence enclosed in 🔤 to {0}.",
+            true,
+            "gpt-4o-mini",
+            0.2,
+            "",
+            "https://api.openai.com/v1",
+            0,
+            OpenAIProtocol.Responses,
+            true,
+            1,
+            new Dictionary<string, string>());
+        var request = new TranslationRequest(
+            Guid.NewGuid(),
+            4,
+            1,
+            "Current sentence.",
+            true,
+            new[]
+            {
+                new TranslationContext("Earlier sentence.", "更早的句子。"),
+                new TranslationContext("Previous sentence.", "上一句。")
+            },
+            settings);
+
+        var responsesInput = TranslateAPI.BuildResponsesInput(request);
+        Assert.Equal(5, responsesInput.Count);
+        Assert.All(responsesInput.Take(4), item => Assert.DoesNotContain("🔤", item.content, StringComparison.Ordinal));
+        Assert.Equal("user", responsesInput[^1].role);
+        Assert.Equal("🔤 Current sentence. 🔤", responsesInput[^1].content);
+
+        var chatMessages = TranslateAPI.BuildMessages(request);
+        Assert.All(chatMessages.Skip(1).Take(4), item => Assert.DoesNotContain("🔤", item.content, StringComparison.Ordinal));
+        Assert.Equal("🔤 Current sentence. 🔤", chatMessages[^1].content);
+
+        string stringInput = TranslateAPI.BuildInput(request);
+        Assert.Equal(2, stringInput.Split("🔤").Length - 1);
+        Assert.Contains("🔤 Current sentence. 🔤", stringInput, StringComparison.Ordinal);
+    }
+
     private sealed class ChunkedReadStream : Stream
     {
         private readonly byte[] buffer;

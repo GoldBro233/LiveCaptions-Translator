@@ -269,7 +269,7 @@ namespace LiveCaptionsTranslator.apis
             {
                 model = request.Settings.ModelName,
                 instructions = FormatPrompt(request),
-                input = BuildInput(request),
+                input = BuildResponsesInput(request),
                 temperature = request.Settings.Temperature,
                 stream = request.Settings.Stream,
                 store = false
@@ -787,7 +787,7 @@ namespace LiveCaptionsTranslator.apis
             string.Equals(finishReason, "length", StringComparison.OrdinalIgnoreCase) ||
             string.Equals(finishReason, "content_filter", StringComparison.OrdinalIgnoreCase);
 
-        private static List<BaseLLMConfig.Message> BuildMessages(TranslationRequest request)
+        internal static List<BaseLLMConfig.Message> BuildMessages(TranslationRequest request)
         {
             var messages = new List<BaseLLMConfig.Message>
             {
@@ -795,18 +795,34 @@ namespace LiveCaptionsTranslator.apis
             };
             foreach (var context in request.Contexts)
             {
-                messages.Add(new BaseLLMConfig.Message { role = "user", content = $"🔤 {context.SourceText} 🔤" });
+                messages.Add(new BaseLLMConfig.Message { role = "user", content = context.SourceText });
                 messages.Add(new BaseLLMConfig.Message { role = "assistant", content = context.TranslatedText });
             }
             messages.Add(new BaseLLMConfig.Message { role = "user", content = $"🔤 {request.Text} 🔤" });
             return messages;
         }
 
-        private static string BuildInput(TranslationRequest request)
+        internal static List<BaseLLMConfig.Message> BuildResponsesInput(TranslationRequest request)
         {
-            var builder = new StringBuilder();
+            var items = new List<BaseLLMConfig.Message>();
             foreach (var context in request.Contexts)
-                builder.Append("🔤 ").Append(context.SourceText).Append(" 🔤 → ")
+            {
+                items.Add(new BaseLLMConfig.Message { role = "user", content = context.SourceText });
+                items.Add(new BaseLLMConfig.Message { role = "assistant", content = context.TranslatedText });
+            }
+            items.Add(new BaseLLMConfig.Message { role = "user", content = $"🔤 {request.Text} 🔤" });
+            return items;
+        }
+
+        internal static string BuildInput(TranslationRequest request)
+        {
+            if (request.Contexts.Count == 0)
+                return $"🔤 {request.Text} 🔤";
+
+            var builder = new StringBuilder();
+            builder.AppendLine("Previous context (for reference only, do not translate or repeat):");
+            foreach (var context in request.Contexts)
+                builder.Append(context.SourceText).Append(" → ")
                     .Append(context.TranslatedText).AppendLine();
             builder.Append("🔤 ").Append(request.Text).Append(" 🔤");
             return builder.ToString();
@@ -819,8 +835,7 @@ namespace LiveCaptionsTranslator.apis
         {
             if (!request.Settings.ContextAware || request.Contexts.Count == 0)
                 return request.Text;
-            var context = string.Join("\n", request.Contexts.Select(item =>
-                $"🔤 {item.SourceText} 🔤 → {item.TranslatedText}"));
+            var context = string.Join(" ", request.Contexts.Select(item => item.SourceText));
             return $"{context} 🔤 {request.Text} 🔤";
         }
 
