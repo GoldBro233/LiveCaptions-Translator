@@ -9,11 +9,13 @@ public sealed class TranslationCache(
     public static readonly TimeSpan EntryLifetime = TimeSpan.FromMinutes(10);
 
     private readonly object sync = new();
-    private readonly Dictionary<string, CacheEntry> entries = new(StringComparer.Ordinal);
+    private readonly Dictionary<string, CacheEntry> entries = new(capacity, StringComparer.Ordinal);
     private readonly LinkedList<string> order = new();
     private readonly int maxEntries = Math.Max(1, capacity);
-    private readonly TimeSpan lifetime = entryLifetime ?? EntryLifetime;
-    private readonly Func<DateTimeOffset> nowFunc = clock ?? (() => DateTimeOffset.UtcNow);
+    private readonly long lifetimeMs = (long)(entryLifetime ?? EntryLifetime).TotalMilliseconds;
+    private readonly Func<DateTimeOffset>? customClock = clock;
+
+    private long NowMs() => customClock != null ? customClock().ToUnixTimeMilliseconds() : Environment.TickCount64;
 
     public bool TryGet(string key, out string value)
     {
@@ -24,15 +26,18 @@ public sealed class TranslationCache(
                 value = "";
                 return false;
             }
-            if (nowFunc() - entry.CreatedAt > lifetime)
+            if (NowMs() - entry.CreatedAtMs > lifetimeMs)
             {
                 entries.Remove(key);
                 order.Remove(entry.Node);
                 value = "";
                 return false;
             }
-            order.Remove(entry.Node);
-            order.AddFirst(entry.Node);
+            if (!ReferenceEquals(entry.Node, order.First))
+            {
+                order.Remove(entry.Node);
+                order.AddFirst(entry.Node);
+            }
             value = entry.Value;
             return true;
         }
@@ -40,17 +45,19 @@ public sealed class TranslationCache(
 
     public void Set(string key, string value)
     {
-        if (string.IsNullOrWhiteSpace(value))
-            return;
+        if (string.IsNullOrWhiteSpace(value)) return;
         lock (sync)
         {
-            var now = nowFunc();
+            long now = NowMs();
             if (entries.TryGetValue(key, out var existing))
             {
                 existing.Value = value;
-                existing.CreatedAt = now;
-                order.Remove(existing.Node);
-                order.AddFirst(existing.Node);
+                existing.CreatedAtMs = now;
+                if (!ReferenceEquals(existing.Node, order.First))
+                {
+                    order.Remove(existing.Node);
+                    order.AddFirst(existing.Node);
+                }
                 return;
             }
 
@@ -63,10 +70,10 @@ public sealed class TranslationCache(
         }
     }
 
-    private sealed class CacheEntry(string value, DateTimeOffset createdAt, LinkedListNode<string> node)
+    private sealed class CacheEntry(string value, long createdAtMs, LinkedListNode<string> node)
     {
         public string Value { get; set; } = value;
-        public DateTimeOffset CreatedAt { get; set; } = createdAt;
+        public long CreatedAtMs { get; set; } = createdAtMs;
         public LinkedListNode<string> Node { get; } = node;
     }
-}
+}

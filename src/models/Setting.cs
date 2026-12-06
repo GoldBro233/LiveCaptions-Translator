@@ -38,6 +38,8 @@ public class Setting : INotifyPropertyChanged
     private Dictionary<string, string> windowBounds;
     private Dictionary<string, List<TranslateAPIConfig>> configs;
     private Dictionary<string, int> configIndices;
+    private TranslationSettingsSnapshot? cachedSnapshot;
+    private long cachedSnapshotVersion = -1;
 
     [JsonIgnore] public long ConfigurationVersion { get; private set; }
     [JsonIgnore] internal Action<bool>? ActiveChangeHandler { get; set; }
@@ -77,11 +79,15 @@ public class Setting : INotifyPropertyChanged
 
     public TranslationSettingsSnapshot CreateTranslationSnapshot()
     {
+        if (cachedSnapshot != null && cachedSnapshotVersion == ConfigurationVersion)
+            return cachedSnapshot;
+
         var cfg = this[ApiName];
         var protocol = OpenAIProtocol.ChatCompletions;
         if (cfg is OpenAIConfig oai) Enum.TryParse(oai.Protocol, true, out protocol);
         var llm = cfg as BaseLLMConfig;
-        return new TranslationSettingsSnapshot(
+        cachedSnapshotVersion = ConfigurationVersion;
+        return cachedSnapshot = new TranslationSettingsSnapshot(
             ApiName,
             ConfigIndices.GetValueOrDefault(ApiName),
             TargetLanguage,

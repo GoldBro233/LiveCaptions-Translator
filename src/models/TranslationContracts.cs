@@ -26,7 +26,40 @@ public sealed record TranslationSettingsSnapshot(
     IReadOnlyDictionary<string, string> Parameters,
     string ApiSecret = "")
 {
+    private string? cacheKeyPrefix;
+
     public string Parameter(string name) => Parameters.TryGetValue(name, out var value) ? value : "";
+
+    internal string CacheKeyPrefix => cacheKeyPrefix ??= BuildPrefix();
+
+    private string BuildPrefix()
+    {
+        var sb = new StringBuilder(128);
+        AppendLenPrefixed(sb, ApiName);
+        AppendLenPrefixed(sb, ConfigIndex.ToString(CultureInfo.InvariantCulture));
+        AppendLenPrefixed(sb, ConfigurationVersion.ToString(CultureInfo.InvariantCulture));
+        AppendLenPrefixed(sb, Protocol.ToString());
+        AppendLenPrefixed(sb, ApiUrl);
+        AppendLenPrefixed(sb, ModelName);
+        AppendLenPrefixed(sb, TargetLanguage);
+        AppendLenPrefixed(sb, Prompt);
+        AppendLenPrefixed(sb, ContextAware.ToString());
+        AppendLenPrefixed(sb, Temperature.ToString("R", CultureInfo.InvariantCulture));
+        AppendLenPrefixed(sb, KeepAlive.ToString(CultureInfo.InvariantCulture));
+        AppendLenPrefixed(sb, Stream.ToString());
+        if (Parameters.Count > 0)
+        {
+            foreach (var (k, v) in Parameters.OrderBy(p => p.Key, StringComparer.Ordinal))
+            {
+                AppendLenPrefixed(sb, k);
+                AppendLenPrefixed(sb, v);
+            }
+        }
+        return sb.ToString();
+    }
+
+    internal static void AppendLenPrefixed(StringBuilder sb, string v) =>
+        sb.Append(v.Length).Append(':').Append(v).Append('|');
 }
 
 public sealed record TranslationRequest(
@@ -38,41 +71,25 @@ public sealed record TranslationRequest(
     IReadOnlyList<TranslationContext> Contexts,
     TranslationSettingsSnapshot Settings)
 {
-    public string CacheKey
-    {
-        get
-        {
-            var sb = new StringBuilder();
-            void Add(string v) => sb.Append(v.Length).Append(':').Append(v).Append('|');
+    private string? cacheKey;
 
-            var s = Settings;
-            Add(s.ApiName);
-            Add(s.ConfigIndex.ToString(CultureInfo.InvariantCulture));
-            Add(s.ConfigurationVersion.ToString(CultureInfo.InvariantCulture));
-            Add(s.Protocol.ToString());
-            Add(s.ApiUrl);
-            Add(s.ModelName);
-            Add(s.TargetLanguage);
-            Add(s.Prompt);
-            Add(s.ContextAware.ToString());
-            Add(s.Temperature.ToString("R", CultureInfo.InvariantCulture));
-            Add(s.KeepAlive.ToString(CultureInfo.InvariantCulture));
-            Add(s.Stream.ToString());
-            foreach (var (k, v) in s.Parameters.OrderBy(p => p.Key, StringComparer.Ordinal))
-            {
-                Add(k);
-                Add(v);
-            }
-            Add(Text);
-            foreach (var c in Contexts)
-            {
-                Add(c.SourceText);
-                Add(c.TranslatedText);
-            }
-            return sb.ToString();
+    public string CacheKey => cacheKey ??= BuildCacheKey();
+
+    private string BuildCacheKey()
+    {
+        string prefix = Settings.CacheKeyPrefix;
+        var sb = new StringBuilder(prefix.Length + Text.Length + Contexts.Count * 32 + 16);
+        sb.Append(prefix);
+        TranslationSettingsSnapshot.AppendLenPrefixed(sb, Text);
+        for (int i = 0; i < Contexts.Count; i++)
+        {
+            var c = Contexts[i];
+            TranslationSettingsSnapshot.AppendLenPrefixed(sb, c.SourceText);
+            TranslationSettingsSnapshot.AppendLenPrefixed(sb, c.TranslatedText);
         }
+        return sb.ToString();
     }
 }
 
 public sealed record CaptionSentence(long Id, int Revision, string Text, bool IsFinal, bool Changed);
-public sealed record CaptionSnapshot(IReadOnlyList<CaptionSentence> Sentences, bool SourceReset);
+public sealed record CaptionSnapshot(IReadOnlyList<CaptionSentence> Sentences, bool SourceReset);

@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 
 using LiveCaptionsTranslator.utils;
@@ -19,7 +20,8 @@ internal sealed class TranslationScheduler
     public static readonly TimeSpan DraftStallPreemptTimeout = TimeSpan.FromMilliseconds(2500);
     public const int MaxConcurrentSentencesWithoutContext = 2;
 
-    private static readonly char[] ClausePunct = ",，、;；—".ToCharArray();
+    private static readonly ScheduledWork EmptyWork = new([], [], []);
+    private static readonly SearchValues<char> ClauseSearch = SearchValues.Create(",，、;；—");
     private static readonly char[] NeutralTrailing = ".。,，、;；—".ToCharArray();
 
     private readonly object stateLock = new();
@@ -29,10 +31,12 @@ internal sealed class TranslationScheduler
     private readonly Dictionary<long, ActiveRequest> activeRequests = new();
     private readonly Dictionary<long, CompletedTranslation> completed = new();
     private readonly HashSet<long> committed = new();
+    private readonly List<PendingCaption> readyBuffer = new();
     private Guid sessionId = Guid.NewGuid();
     private long? currentSentenceId;
 
     public Guid SessionId { get { lock (stateLock) return sessionId; } }
+    public bool HasPendingWork { get { lock (stateLock) return pending.Count > 0; } }
 
     public void ResetSession()
     {
@@ -114,21 +118,29 @@ internal sealed class TranslationScheduler
         Func<Guid, long, IReadOnlyList<TranslationContext>> contextProvider,
         Func<TranslationSettingsSnapshot> settingsProvider)
     {
-        var cancels = new List<(Guid, long)>();
-        var toStart = new List<TranslationRequest>();
-        var reused = new List<ReusedTranslation>();
-
         lock (stateLock)
         {
-            var ready = pending.Values.Where(i => IsReady(i, now, throttle)).OrderBy(i => i.SentenceId).ToList();
-            if (ready.Count == 0) return new(cancels, toStart, reused);
+            if (pending.Count == 0) return EmptyWork;
+
+            readyBuffer.Clear();
+            foreach (var item in pending.Values)
+                if (IsReady(item, now, throttle)) readyBuffer.Add(item);
+            if (readyBuffer.Count == 0) return EmptyWork;
+            if (readyBuffer.Count > 1) readyBuffer.Sort((a, b) => a.SentenceId.CompareTo(b.SentenceId));
+
+            var cancels = new List<(Guid, long)>();
+            var toStart = new List<TranslationRequest>();
+            var reused = new List<ReusedTranslation>();
 
             if (contextAware)
             {
-                var earliest = ready[0];
+                var earliest = readyBuffer[0];
                 if (activeRequests.Count > 0)
                 {
-                    if (earliest.SentenceId < activeRequests.Keys.Min())
+                    long minActive = long.MaxValue;
+                    foreach (long k in activeRequests.Keys) if (k < minActive) minActive = k;
+
+                    if (earliest.SentenceId < minActive)
                     {
                         foreach (var a in activeRequests.Values)
                         {
@@ -142,14 +154,15 @@ internal sealed class TranslationScheduler
                         cancels.Add((same.Request.SessionId, same.Request.SentenceId));
                         activeRequests.Remove(earliest.SentenceId);
                     }
-                    else return new(cancels, toStart, reused);
+                    else return EmptyWork;
                 }
                 DispatchLocked(earliest, now, contextProvider, settingsProvider, toStart, reused);
             }
             else
             {
-                foreach (var c in ready)
+                for (int i = 0; i < readyBuffer.Count; i++)
                 {
+                    var c = readyBuffer[i];
                     if (!activeRequests.TryGetValue(c.SentenceId, out var a) || !ShouldPreempt(a, c, now)) continue;
                     cancels.Add((a.Request.SessionId, a.Request.SentenceId));
                     activeRequests.Remove(c.SentenceId);
@@ -157,15 +170,37 @@ internal sealed class TranslationScheduler
                 }
                 while (activeRequests.Count < MaxConcurrentSentencesWithoutContext)
                 {
-                    var next = (currentSentenceId is { } cur
-                        ? ready.FirstOrDefault(i => i.SentenceId == cur && !activeRequests.ContainsKey(i.SentenceId) && NeedsSubmission(i))
-                        : null) ?? ready.FirstOrDefault(i => !activeRequests.ContainsKey(i.SentenceId) && NeedsSubmission(i));
+                    PendingCaption? next = null;
+                    if (currentSentenceId is { } cur)
+                    {
+                        for (int i = 0; i < readyBuffer.Count; i++)
+                        {
+                            var cand = readyBuffer[i];
+                            if (cand.SentenceId == cur && !activeRequests.ContainsKey(cand.SentenceId) && NeedsSubmission(cand))
+                            {
+                                next = cand;
+                                break;
+                            }
+                        }
+                    }
+                    if (next == null)
+                    {
+                        for (int i = 0; i < readyBuffer.Count; i++)
+                        {
+                            var cand = readyBuffer[i];
+                            if (!activeRequests.ContainsKey(cand.SentenceId) && NeedsSubmission(cand))
+                            {
+                                next = cand;
+                                break;
+                            }
+                        }
+                    }
                     if (next == null) break;
                     DispatchLocked(next, now, contextProvider, settingsProvider, toStart, reused);
                 }
             }
+            return cancels.Count == 0 && toStart.Count == 0 && reused.Count == 0 ? EmptyWork : new(cancels, toStart, reused);
         }
-        return new(cancels, toStart, reused);
     }
 
     public bool IsActiveSession(TranslationRequest req) { lock (stateLock) return req.SessionId == sessionId; }
@@ -217,10 +252,13 @@ internal sealed class TranslationScheduler
             }
             foreach (long id in completed.Keys.Where(id => id > revisedSentenceId).ToList())
                 completed.Remove(id);
-            foreach (var p in pending.Values.Where(i => i.SentenceId > revisedSentenceId && i.SubmittedRevision > 0))
+            foreach (var p in pending.Values)
             {
-                p.ContextInvalidated = true;
-                p.FirstUnsentChangeAt ??= now;
+                if (p.SentenceId > revisedSentenceId && p.SubmittedRevision > 0)
+                {
+                    p.ContextInvalidated = true;
+                    p.FirstUnsentChangeAt ??= now;
+                }
             }
             foreach (var t in tracked.Values.Where(i => i.SentenceId > revisedSentenceId).OrderBy(i => i.SentenceId).Take(Math.Max(1, maxContexts)))
             {
@@ -273,9 +311,9 @@ internal sealed class TranslationScheduler
         if (i.LastSubmittedAt == null)
             return HasInitialContent(i.Text) || (i.FirstUnsentChangeAt is { } f && now - f >= InitialDraftDelay);
         var since = now - i.LastSubmittedAt.Value;
-        return since >= throttle ||
-            (i.Text.TrimEnd() is { Length: > 0 } tr && Array.IndexOf(ClausePunct, tr[^1]) >= 0 && since >= ClauseTriggerMinInterval) ||
-            (i.FirstUnsentChangeAt is { } first && now - first >= TranslationMaxWait);
+        if (since >= throttle) return true;
+        if (since >= ClauseTriggerMinInterval && i.Text.AsSpan().TrimEnd() is { Length: > 0 } tr && ClauseSearch.Contains(tr[^1])) return true;
+        return i.FirstUnsentChangeAt is { } first && now - first >= TranslationMaxWait;
     }
 
     private static bool HasInitialContent(string text)
@@ -284,7 +322,7 @@ internal sealed class TranslationScheduler
         bool inWord = false;
         foreach (char ch in text)
         {
-            if (Array.IndexOf(ClausePunct, ch) >= 0 || (TextUtil.isCJChar(ch) && ++cjk >= 4)) return true;
+            if (ClauseSearch.Contains(ch) || (TextUtil.isCJChar(ch) && ++cjk >= 4)) return true;
             if (char.IsWhiteSpace(ch)) inWord = false;
             else if (!inWord && (inWord = true) && ++words >= 2) return true;
         }
@@ -293,10 +331,20 @@ internal sealed class TranslationScheduler
 
     private static string NormalizeNeutral(string text) => text.Trim().TrimEnd(NeutralTrailing).Trim();
 
-    private static string ContextSig(IReadOnlyList<TranslationContext> contexts) =>
-        contexts.Count == 0 ? "" : string.Concat(contexts.Select(c => $"{c.SourceText.Length}:{c.SourceText}|{c.TranslatedText.Length}:{c.TranslatedText}|"));
+    private static string ContextSig(IReadOnlyList<TranslationContext> contexts)
+    {
+        if (contexts.Count == 0) return "";
+        var sb = new StringBuilder(contexts.Count * 32);
+        for (int i = 0; i < contexts.Count; i++)
+        {
+            var c = contexts[i];
+            TranslationSettingsSnapshot.AppendLenPrefixed(sb, c.SourceText);
+            TranslationSettingsSnapshot.AppendLenPrefixed(sb, c.TranslatedText);
+        }
+        return sb.ToString();
+    }
 
-    private sealed record TrackedSentence(long SentenceId, int Revision, string Text, bool IsFinal);
+    private readonly record struct TrackedSentence(long SentenceId, int Revision, string Text, bool IsFinal);
     private sealed record ActiveRequest(TranslationRequest Request, DateTimeOffset StartedAt);
     private sealed record CompletedTranslation(string NormSource, string Text, long ConfigVer, string CtxSig, long ElapsedMs);
 
