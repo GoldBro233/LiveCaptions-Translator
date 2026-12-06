@@ -91,6 +91,18 @@ public sealed class HistoryAndContextTests
         Assert.Single(contextForSentence2);
         Assert.Equal("First.", contextForSentence2[0].SourceText);
 
+        // Currently displayed sentence must not appear in previous-translation display lists.
+        caption.SetCurrentDisplaySentence(sessionId, 2);
+        var previousWhileOn2 = caption.GetPreviousContexts(5, excludeCurrentDisplayed: true).ToArray();
+        Assert.Single(previousWhileOn2);
+        Assert.Equal(1, previousWhileOn2[0].SentenceId);
+
+        // Moving to sentence 3 shifts sentence 2 into previous-translation display lists.
+        caption.SetCurrentDisplaySentence(sessionId, 3);
+        var previousWhileOn3 = caption.GetPreviousContexts(5, excludeCurrentDisplayed: true).ToArray();
+        Assert.Equal(2, previousWhileOn3.Length);
+        Assert.Equal(2, previousWhileOn3[1].SentenceId);
+
         caption.ClearContexts();
     }
 

@@ -160,6 +160,56 @@ public sealed class TranslationSchedulerTests
         Assert.Equal(2, rev2.Revision);
     }
 
+    [Fact]
+    public void NeutralPeriodFinalizationReusesCompletedDraftWithoutRedundantRequest()
+    {
+        var scheduler = new TranslationScheduler();
+        var t0 = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var throttle = TimeSpan.FromMilliseconds(300);
+
+        scheduler.SetCurrentSentence(1);
+        scheduler.ScheduleSentence(new CaptionSentence(1, 1, "I found a lake", IsFinal: false, Changed: true), t0);
+        var rev1 = Assert.Single(Dequeue(scheduler, t0, throttle, contextAware: false).RequestsToStart);
+
+        scheduler.RecordCompletedTranslation(rev1, "我找到了一片湖。", elapsedMilliseconds: 360);
+        scheduler.FinishRequest(rev1);
+
+        // Appending only a period should reuse the completed draft immediately (0 extra requests).
+        scheduler.ScheduleSentence(new CaptionSentence(1, 2, "I found a lake.", IsFinal: true, Changed: true), t0.AddMilliseconds(400));
+        var finalWork = Dequeue(scheduler, t0.AddMilliseconds(400), throttle, contextAware: false);
+
+        Assert.Empty(finalWork.Cancellations);
+        Assert.Empty(finalWork.RequestsToStart);
+        var reused = Assert.Single(finalWork.ReusedCompletions);
+        Assert.Equal(2, reused.Request.Revision);
+        Assert.True(reused.Request.IsFinal);
+        Assert.Equal("我找到了一片湖。", reused.TranslatedText);
+        Assert.Equal(360, reused.ElapsedMilliseconds);
+    }
+
+    [Fact]
+    public void QuestionMarkFinalizationRetranslatesInsteadOfReusingStatementDraft()
+    {
+        var scheduler = new TranslationScheduler();
+        var t0 = new DateTimeOffset(2026, 1, 1, 0, 0, 0, TimeSpan.Zero);
+        var throttle = TimeSpan.FromMilliseconds(300);
+
+        scheduler.SetCurrentSentence(1);
+        scheduler.ScheduleSentence(new CaptionSentence(1, 1, "You ready", IsFinal: false, Changed: true), t0);
+        var rev1 = Assert.Single(Dequeue(scheduler, t0, throttle, contextAware: false).RequestsToStart);
+
+        scheduler.RecordCompletedTranslation(rev1, "你准备好了", elapsedMilliseconds: 310);
+        scheduler.FinishRequest(rev1);
+
+        // Adding "?" changes sentence mood, so it must re-translate.
+        scheduler.ScheduleSentence(new CaptionSentence(1, 2, "You ready?", IsFinal: true, Changed: true), t0.AddMilliseconds(400));
+        var finalWork = Dequeue(scheduler, t0.AddMilliseconds(400), throttle, contextAware: false);
+
+        Assert.Empty(finalWork.ReusedCompletions);
+        var rev2 = Assert.Single(finalWork.RequestsToStart);
+        Assert.Equal("You ready?", rev2.Text);
+    }
+
     private static ScheduledWork Dequeue(
         TranslationScheduler scheduler,
         DateTimeOffset now,

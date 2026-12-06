@@ -59,7 +59,7 @@
                         <Setter Property="Opacity" Value="1.0" />
                         <Style.Triggers>
                             <DataTrigger Binding="{Binding IsTranslationProvisional}" Value="True">
-                                <Setter Property="Opacity" Value="0.78" />
+                                <Setter Property="Opacity" Value="0.86" />
                             </DataTrigger>
                         </Style.Triggers>
                     </Style>

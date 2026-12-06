@@ -167,11 +167,13 @@ namespace LiveCaptionsTranslator.models
 
                         if (update.Kind == TranslationUpdateKind.Text)
                         {
-                            PublishShared(shared, TranslationUpdateKind.Text, update.Text, null, stopwatch.ElapsedMilliseconds);
+                            long tokenLatency = CaptureFirstTokenLatencyLocked(shared, stopwatch.ElapsedMilliseconds);
+                            PublishShared(shared, TranslationUpdateKind.Text, update.Text, null, tokenLatency);
                         }
                         else if (update.Kind == TranslationUpdateKind.Completed)
                         {
                             string finalText = AppendAndReadLocked(shared, update.Text);
+                            long totalLatency = Math.Max(1, stopwatch.ElapsedMilliseconds);
                             if (string.IsNullOrWhiteSpace(finalText))
                             {
                                 terminal = true;
@@ -180,7 +182,7 @@ namespace LiveCaptionsTranslator.models
                                     TranslationUpdateKind.Incomplete,
                                     string.Empty,
                                     "The translation completed without producing any text.",
-                                    stopwatch.ElapsedMilliseconds);
+                                    totalLatency);
                             }
                             else
                             {
@@ -192,7 +194,7 @@ namespace LiveCaptionsTranslator.models
                                     TranslationUpdateKind.Completed,
                                     string.Empty,
                                     null,
-                                    stopwatch.ElapsedMilliseconds);
+                                    totalLatency);
                             }
                         }
                         else if (update.Kind is TranslationUpdateKind.Failed or TranslationUpdateKind.Incomplete)
@@ -244,6 +246,15 @@ namespace LiveCaptionsTranslator.models
                 if (entered)
                     activeRequests.Release();
                 CleanupShared(shared);
+            }
+        }
+
+        private long CaptureFirstTokenLatencyLocked(SharedTranslation shared, long elapsedMilliseconds)
+        {
+            lock (sync)
+            {
+                shared.FirstTokenElapsedMilliseconds ??= Math.Max(1, elapsedMilliseconds);
+                return shared.FirstTokenElapsedMilliseconds.Value;
             }
         }
 
@@ -342,6 +353,7 @@ namespace LiveCaptionsTranslator.models
             public CancellationToken Token => cancellation.Token;
             public List<TranslationWork> Subscribers { get; } = new();
             public StringBuilder Text { get; } = new();
+            public long? FirstTokenElapsedMilliseconds { get; set; }
             public bool IsDisposed { get; private set; }
 
             public SharedTranslation(TranslationRequest request)

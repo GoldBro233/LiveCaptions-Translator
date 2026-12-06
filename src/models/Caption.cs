@@ -20,6 +20,8 @@ namespace LiveCaptionsTranslator.models
         private string overlayCurrentTranslation = " ";
         private string overlayNoticePrefix = " ";
         private bool isTranslationProvisional;
+        private Guid? currentDisplaySessionId;
+        private long? currentDisplaySentenceId;
 
         public event PropertyChangedEventHandler? PropertyChanged;
 
@@ -38,7 +40,7 @@ namespace LiveCaptionsTranslator.models
             GetPreviousContexts(Translator.Setting.NumContexts);
         public string AwareContextsCaption => GetPreviousText(Translator.Setting.NumContexts, TextType.Caption);
         public IEnumerable<TranslationHistoryEntry> DisplayLogCards =>
-            GetPreviousContexts(Translator.Setting.DisplaySentences).Reverse();
+            GetPreviousContexts(Translator.Setting.DisplaySentences, excludeCurrentDisplayed: true).Reverse();
 
         public string DisplayOriginalCaption
         {
@@ -97,7 +99,7 @@ namespace LiveCaptionsTranslator.models
             }
         }
         public string OverlayPreviousTranslation =>
-            GetPreviousText(Translator.Setting.DisplaySentences, TextType.Translation);
+            GetPreviousText(Translator.Setting.DisplaySentences, TextType.Translation, excludeCurrentDisplayed: true);
 
         private Caption()
         {
@@ -173,17 +175,38 @@ namespace LiveCaptionsTranslator.models
             OnPropertyChanged(nameof(OverlayPreviousTranslation));
         }
 
+        public void SetCurrentDisplaySentence(Guid? sessionId, long? sentenceId)
+        {
+            bool changed;
+            lock (contextsLock)
+            {
+                changed = currentDisplaySessionId != sessionId || currentDisplaySentenceId != sentenceId;
+                currentDisplaySessionId = sessionId;
+                currentDisplaySentenceId = sentenceId;
+            }
+
+            if (changed)
+            {
+                OnPropertyChanged(nameof(DisplayLogCards));
+                OnPropertyChanged(nameof(OverlayPreviousTranslation));
+            }
+        }
+
         public void ClearContexts()
         {
             lock (contextsLock)
+            {
                 contexts.Clear();
+                currentDisplaySessionId = null;
+                currentDisplaySentenceId = null;
+            }
             OnPropertyChanged(nameof(DisplayLogCards));
             OnPropertyChanged(nameof(OverlayPreviousTranslation));
         }
 
-        public string GetPreviousText(int count, TextType textType)
+        public string GetPreviousText(int count, TextType textType, bool excludeCurrentDisplayed = false)
         {
-            var entries = GetPreviousContexts(count).ToList();
+            var entries = GetPreviousContexts(count, excludeCurrentDisplayed).ToList();
             if (entries.Count == 0)
                 return string.Empty;
 
@@ -213,19 +236,28 @@ namespace LiveCaptionsTranslator.models
             return previous;
         }
 
-        public IEnumerable<TranslationHistoryEntry> GetPreviousContexts(int count)
+        public IEnumerable<TranslationHistoryEntry> GetPreviousContexts(int count, bool excludeCurrentDisplayed = false)
         {
             if (count <= 0)
                 return [];
             lock (contextsLock)
             {
-                return contexts
-                    .Reverse()
-                    .Take(count)
-                    .Reverse()
+                IEnumerable<TranslationHistoryEntry> query = contexts
                     .Where(entry => !string.Equals(entry.TranslatedText, "N/A", StringComparison.Ordinal) &&
-                                   !entry.TranslatedText.Contains("[ERROR]", StringComparison.Ordinal) &&
-                                   !entry.TranslatedText.Contains("[WARNING]", StringComparison.Ordinal))
+                                    !entry.TranslatedText.Contains("[ERROR]", StringComparison.Ordinal) &&
+                                    !entry.TranslatedText.Contains("[WARNING]", StringComparison.Ordinal));
+
+                if (excludeCurrentDisplayed &&
+                    currentDisplaySessionId.HasValue &&
+                    currentDisplaySentenceId.HasValue)
+                {
+                    query = query.Where(entry =>
+                        entry.SessionId != currentDisplaySessionId.Value ||
+                        entry.SentenceId != currentDisplaySentenceId.Value);
+                }
+
+                return query
+                    .TakeLast(count)
                     .ToArray();
             }
         }

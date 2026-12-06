@@ -33,6 +33,10 @@ namespace LiveCaptionsTranslator
         private static PendingDisplayUpdate? pendingUiDisplay;
         private static DateTimeOffset lastUiFlushUtc = DateTimeOffset.MinValue;
         private static bool uiFlushScheduled;
+        private static long? lastRenderedSentenceId;
+        private static int lastRenderedRevision;
+        private static string lastRenderedText = string.Empty;
+        private static long lastRenderedLatencyMs;
 
         private static readonly TimeSpan UiFlushInterval = TimeSpan.FromMilliseconds(45);
 
@@ -133,7 +137,7 @@ namespace LiveCaptionsTranslator
                 var latest = snapshot.Sentences[^1];
                 bool sentenceChanged = scheduler.SetCurrentSentence(latest.Id);
                 if (sentenceChanged)
-                    InvalidatePendingUiDisplay();
+                    InvalidatePendingUiDisplay(resetRenderedState: true);
                 UpdateOriginalDisplay(snapshot, latest, sentenceChanged);
 
                 foreach (var sentence in snapshot.Sentences)
@@ -186,6 +190,23 @@ namespace LiveCaptionsTranslator
 
             foreach (var cancellation in work.Cancellations)
                 translationTaskQueue.CancelSentence(cancellation.SessionId, cancellation.SentenceId);
+
+            foreach (var reused in work.ReusedCompletions)
+            {
+                if (LogOnlyFlag)
+                {
+                    _ = CommitLogOnlyAsync(reused.Request);
+                }
+                else
+                {
+                    updateChannel.Writer.TryWrite(new TranslationTaskUpdate(
+                        reused.Request,
+                        TranslationUpdateKind.Completed,
+                        reused.TranslatedText,
+                        null,
+                        reused.ElapsedMilliseconds));
+                }
+            }
 
             foreach (var request in work.RequestsToStart)
             {
@@ -249,6 +270,8 @@ namespace LiveCaptionsTranslator
 
             if (update.Kind == TranslationUpdateKind.Completed)
             {
+                scheduler.RecordCompletedTranslation(update.Request, update.Text, update.ElapsedMilliseconds);
+
                 if (scheduler.CanDisplayUpdate(update.Request, markAsDisplayed: false))
                 {
                     bool isStillProvisional = !update.Request.IsFinal || !scheduler.IsLatestRevision(update.Request);
@@ -376,11 +399,13 @@ namespace LiveCaptionsTranslator
 
         private static void UpdateOriginalDisplay(CaptionSnapshot snapshot, CaptionSentence latest, bool sentenceChanged)
         {
+            Guid activeSessionId = scheduler.SessionId;
             string overlay = string.Join(" ", snapshot.Sentences
                 .TakeLast(Math.Max(1, Setting.DisplaySentences + 1))
                 .Select(sentence => sentence.Text));
             UpdateCaption(() =>
             {
+                Caption.SetCurrentDisplaySentence(activeSessionId, latest.Id);
                 Caption.OverlayOriginalCaption = overlay;
                 Caption.DisplayOriginalCaption = TextUtil.ShortenDisplaySentence(
                     latest.Text, TextUtil.VERYLONG_THRESHOLD);
@@ -483,13 +508,20 @@ namespace LiveCaptionsTranslator
             await ApplyDisplayUpdateAsync(display);
         }
 
-        private static void InvalidatePendingUiDisplay()
+        private static void InvalidatePendingUiDisplay(bool resetRenderedState = false)
         {
             lock (uiDisplayLock)
             {
                 uiDisplayGeneration++;
                 pendingUiDisplay = null;
                 uiFlushScheduled = false;
+                if (resetRenderedState)
+                {
+                    lastRenderedSentenceId = null;
+                    lastRenderedRevision = 0;
+                    lastRenderedText = string.Empty;
+                    lastRenderedLatencyMs = 0;
+                }
             }
         }
 
@@ -497,6 +529,32 @@ namespace LiveCaptionsTranslator
         {
             if (string.IsNullOrWhiteSpace(display.Text))
                 return;
+
+            long effectiveLatencyMs;
+            lock (uiDisplayLock)
+            {
+                // Avoid collapsing already-displayed text back to a tiny 1-2 char streaming prefix
+                // when a newer revision of the same sentence begins streaming.
+                if (display.IsProvisional &&
+                    !display.IsError &&
+                    lastRenderedSentenceId == display.Request.SentenceId &&
+                    display.Request.Revision > lastRenderedRevision &&
+                    lastRenderedText.Length > 0 &&
+                    display.Text.Length < Math.Max(1, lastRenderedText.Length - 2))
+                {
+                    return;
+                }
+
+                effectiveLatencyMs = display.ElapsedMilliseconds > 0
+                    ? display.ElapsedMilliseconds
+                    : (lastRenderedSentenceId == display.Request.SentenceId ? lastRenderedLatencyMs : 0);
+
+                lastRenderedSentenceId = display.Request.SentenceId;
+                lastRenderedRevision = display.Request.Revision;
+                lastRenderedText = display.Text;
+                if (effectiveLatencyMs > 0)
+                    lastRenderedLatencyMs = effectiveLatencyMs;
+            }
 
             await RunOnUiAsync(() =>
             {
@@ -514,7 +572,7 @@ namespace LiveCaptionsTranslator
                     return;
                 }
 
-                string noticePrefix = BuildNoticePrefix(display);
+                string noticePrefix = BuildNoticePrefix(effectiveLatencyMs);
                 string displayText = noticePrefix.Length > 0
                     ? $"{noticePrefix} {display.Text}"
                     : display.Text;
@@ -527,16 +585,11 @@ namespace LiveCaptionsTranslator
             });
         }
 
-        private static string BuildNoticePrefix(PendingDisplayUpdate display)
+        private static string BuildNoticePrefix(long latencyMilliseconds)
         {
-            string latencyPrefix = Setting.MainWindow.LatencyShow && display.ElapsedMilliseconds > 0
-                ? $"[{display.ElapsedMilliseconds}ms]"
+            return Setting.MainWindow.LatencyShow && latencyMilliseconds > 0
+                ? $"[{latencyMilliseconds}ms]"
                 : string.Empty;
-
-            if (display.IsProvisional)
-                return latencyPrefix.Length > 0 ? $"{latencyPrefix} [...]" : "[...]";
-
-            return latencyPrefix;
         }
 
         private static string StripPrefix(string message, string prefix)
@@ -549,7 +602,7 @@ namespace LiveCaptionsTranslator
 
         private static void BeginNewSession(bool clearContexts, bool resetTracker)
         {
-            InvalidatePendingUiDisplay();
+            InvalidatePendingUiDisplay(resetRenderedState: true);
             scheduler.ResetSession();
             if (resetTracker)
                 sentenceTracker.Reset();
@@ -558,6 +611,7 @@ namespace LiveCaptionsTranslator
                 UpdateCaption(Caption.ClearContexts);
             UpdateCaption(() =>
             {
+                Caption.SetCurrentDisplaySentence(null, null);
                 Caption.IsTranslationProvisional = false;
                 Caption.OriginalCaption = string.Empty;
                 Caption.TranslatedCaption = string.Empty;

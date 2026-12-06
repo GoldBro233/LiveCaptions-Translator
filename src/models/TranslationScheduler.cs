@@ -1,10 +1,18 @@
+using System.Text;
+
 using LiveCaptionsTranslator.utils;
 
 namespace LiveCaptionsTranslator.models
 {
+    internal sealed record ReusedTranslation(
+        TranslationRequest Request,
+        string TranslatedText,
+        long ElapsedMilliseconds);
+
     internal sealed record ScheduledWork(
         IReadOnlyList<(Guid SessionId, long SentenceId)> Cancellations,
-        IReadOnlyList<TranslationRequest> RequestsToStart);
+        IReadOnlyList<TranslationRequest> RequestsToStart,
+        IReadOnlyList<ReusedTranslation> ReusedCompletions);
 
     internal sealed class TranslationScheduler
     {
@@ -16,6 +24,7 @@ namespace LiveCaptionsTranslator.models
         public const int MaxConcurrentSentencesWithoutContext = 2;
 
         private static readonly char[] ClausePunctuation = ",，、;；—".ToCharArray();
+        private static readonly char[] NeutralTrailingPunctuation = ".。,，、;；—".ToCharArray();
 
         private readonly object stateLock = new();
         private readonly Dictionary<long, PendingCaption> pending = new();
@@ -23,6 +32,7 @@ namespace LiveCaptionsTranslator.models
         private readonly Dictionary<long, int> latestRevisions = new();
         private readonly Dictionary<long, int> displayedRevisions = new();
         private readonly Dictionary<long, ActiveRequestState> activeRequests = new();
+        private readonly Dictionary<long, CompletedTranslationState> completedTranslations = new();
         private readonly HashSet<long> committedSentences = new();
 
         private Guid sessionId = Guid.NewGuid();
@@ -48,6 +58,7 @@ namespace LiveCaptionsTranslator.models
                 latestRevisions.Clear();
                 displayedRevisions.Clear();
                 activeRequests.Clear();
+                completedTranslations.Clear();
                 committedSentences.Clear();
             }
         }
@@ -122,6 +133,28 @@ namespace LiveCaptionsTranslator.models
             }
         }
 
+        public void RecordCompletedTranslation(
+            TranslationRequest request,
+            string translatedText,
+            long elapsedMilliseconds)
+        {
+            if (string.IsNullOrWhiteSpace(translatedText))
+                return;
+
+            lock (stateLock)
+            {
+                if (request.SessionId != sessionId)
+                    return;
+
+                completedTranslations[request.SentenceId] = new CompletedTranslationState(
+                    NormalizeNeutralPunctuation(request.Text),
+                    translatedText,
+                    request.Settings.ConfigurationVersion,
+                    BuildContextSignature(request.Contexts),
+                    elapsedMilliseconds);
+            }
+        }
+
         public ScheduledWork DequeueNextWork(
             DateTimeOffset now,
             TimeSpan throttle,
@@ -131,6 +164,7 @@ namespace LiveCaptionsTranslator.models
         {
             var cancellations = new List<(Guid SessionId, long SentenceId)>();
             var requestsToStart = new List<TranslationRequest>();
+            var reusedCompletions = new List<ReusedTranslation>();
 
             lock (stateLock)
             {
@@ -140,7 +174,7 @@ namespace LiveCaptionsTranslator.models
                     .ToList();
 
                 if (readyCandidates.Count == 0)
-                    return new ScheduledWork(cancellations, requestsToStart);
+                    return new ScheduledWork(cancellations, requestsToStart, reusedCompletions);
 
                 if (contextAware)
                 {
@@ -150,7 +184,8 @@ namespace LiveCaptionsTranslator.models
                         contextProvider,
                         settingsProvider,
                         cancellations,
-                        requestsToStart);
+                        requestsToStart,
+                        reusedCompletions);
                 }
                 else
                 {
@@ -160,11 +195,12 @@ namespace LiveCaptionsTranslator.models
                         contextProvider,
                         settingsProvider,
                         cancellations,
-                        requestsToStart);
+                        requestsToStart,
+                        reusedCompletions);
                 }
             }
 
-            return new ScheduledWork(cancellations, requestsToStart);
+            return new ScheduledWork(cancellations, requestsToStart, reusedCompletions);
         }
 
         public bool IsActiveSession(TranslationRequest request)
@@ -268,6 +304,9 @@ namespace LiveCaptionsTranslator.models
                     cancellations.Add((active.Request.SessionId, id));
                 }
 
+                foreach (long id in completedTranslations.Keys.Where(id => id > revisedSentenceId).ToList())
+                    completedTranslations.Remove(id);
+
                 foreach (var item in pending.Values)
                 {
                     if (item.SentenceId > revisedSentenceId && item.SubmittedRevision > 0)
@@ -312,7 +351,8 @@ namespace LiveCaptionsTranslator.models
             Func<Guid, long, IReadOnlyList<TranslationContext>> contextProvider,
             Func<TranslationSettingsSnapshot> settingsProvider,
             List<(Guid SessionId, long SentenceId)> cancellations,
-            List<TranslationRequest> requestsToStart)
+            List<TranslationRequest> requestsToStart,
+            List<ReusedTranslation> reusedCompletions)
         {
             var earliest = readyCandidates[0];
             if (activeRequests.Count > 0)
@@ -341,7 +381,7 @@ namespace LiveCaptionsTranslator.models
                 }
             }
 
-            requestsToStart.Add(StartCandidateLocked(earliest, now, contextProvider, settingsProvider));
+            DispatchCandidateLocked(earliest, now, contextProvider, settingsProvider, requestsToStart, reusedCompletions);
         }
 
         private void DequeueWithoutContextLocked(
@@ -350,9 +390,9 @@ namespace LiveCaptionsTranslator.models
             Func<Guid, long, IReadOnlyList<TranslationContext>> contextProvider,
             Func<TranslationSettingsSnapshot> settingsProvider,
             List<(Guid SessionId, long SentenceId)> cancellations,
-            List<TranslationRequest> requestsToStart)
+            List<TranslationRequest> requestsToStart,
+            List<ReusedTranslation> reusedCompletions)
         {
-            // First handle any eligible same-sentence preemptions (e.g. finalized with new text or stalled draft).
             foreach (var candidate in readyCandidates)
             {
                 if (!activeRequests.TryGetValue(candidate.SentenceId, out var active))
@@ -362,10 +402,9 @@ namespace LiveCaptionsTranslator.models
 
                 cancellations.Add((active.Request.SessionId, active.Request.SentenceId));
                 activeRequests.Remove(candidate.SentenceId);
-                requestsToStart.Add(StartCandidateLocked(candidate, now, contextProvider, settingsProvider));
+                DispatchCandidateLocked(candidate, now, contextProvider, settingsProvider, requestsToStart, reusedCompletions);
             }
 
-            // Then fill remaining concurrency slots, prioritizing the live sentence so background finalization never stalls display.
             while (activeRequests.Count < MaxConcurrentSentencesWithoutContext)
             {
                 PendingCaption? next = null;
@@ -373,24 +412,30 @@ namespace LiveCaptionsTranslator.models
                 {
                     next = readyCandidates.FirstOrDefault(item =>
                         item.SentenceId == currentSentenceId.Value &&
-                        !activeRequests.ContainsKey(item.SentenceId));
+                        !activeRequests.ContainsKey(item.SentenceId) &&
+                        NeedsSubmission(item));
                 }
 
-                next ??= readyCandidates.FirstOrDefault(item => !activeRequests.ContainsKey(item.SentenceId));
+                next ??= readyCandidates.FirstOrDefault(item =>
+                    !activeRequests.ContainsKey(item.SentenceId) &&
+                    NeedsSubmission(item));
                 if (next == null)
                     break;
 
-                requestsToStart.Add(StartCandidateLocked(next, now, contextProvider, settingsProvider));
+                DispatchCandidateLocked(next, now, contextProvider, settingsProvider, requestsToStart, reusedCompletions);
             }
         }
 
-        private TranslationRequest StartCandidateLocked(
+        private void DispatchCandidateLocked(
             PendingCaption candidate,
             DateTimeOffset now,
             Func<Guid, long, IReadOnlyList<TranslationContext>> contextProvider,
-            Func<TranslationSettingsSnapshot> settingsProvider)
+            Func<TranslationSettingsSnapshot> settingsProvider,
+            List<TranslationRequest> requestsToStart,
+            List<ReusedTranslation> reusedCompletions)
         {
             var contexts = contextProvider(sessionId, candidate.SentenceId);
+            var settings = settingsProvider();
             var request = new TranslationRequest(
                 sessionId,
                 candidate.SentenceId,
@@ -398,7 +443,23 @@ namespace LiveCaptionsTranslator.models
                 candidate.Text,
                 candidate.IsFinal,
                 contexts,
-                settingsProvider());
+                settings);
+
+            if (candidate.IsFinal &&
+                !candidate.ContextInvalidated &&
+                completedTranslations.TryGetValue(candidate.SentenceId, out var prior) &&
+                prior.ConfigurationVersion == settings.ConfigurationVersion &&
+                string.Equals(prior.NormalizedSource, NormalizeNeutralPunctuation(candidate.Text), StringComparison.Ordinal) &&
+                string.Equals(prior.ContextSignature, BuildContextSignature(contexts), StringComparison.Ordinal))
+            {
+                candidate.LastSubmittedAt = now;
+                candidate.SubmittedRevision = candidate.Revision;
+                candidate.SubmittedAsFinal = true;
+                candidate.ContextInvalidated = false;
+                candidate.FirstUnsentChangeAt = null;
+                reusedCompletions.Add(new ReusedTranslation(request, prior.TranslatedText, prior.ElapsedMilliseconds));
+                return;
+            }
 
             candidate.LastSubmittedAt = now;
             candidate.SubmittedRevision = candidate.Revision;
@@ -406,7 +467,7 @@ namespace LiveCaptionsTranslator.models
             candidate.ContextInvalidated = false;
             candidate.FirstUnsentChangeAt = null;
             activeRequests[candidate.SentenceId] = new ActiveRequestState(request, now);
-            return request;
+            requestsToStart.Add(request);
         }
 
         private static bool ShouldPreemptSameSentence(
@@ -419,12 +480,18 @@ namespace LiveCaptionsTranslator.models
 
             if (candidate.IsFinal)
             {
-                // If finalized with newer text, cancel obsolete draft or earlier final immediately.
-                // If pause-finalized with the exact same text already in flight, let the in-flight request finish and populate cache.
+                // If only neutral trailing punctuation changed (e.g. "." added) or pause-finalized
+                // with the same words already in flight, let the in-flight request finish and reuse it.
+                if (string.Equals(
+                    NormalizeNeutralPunctuation(candidate.Text),
+                    NormalizeNeutralPunctuation(active.Request.Text),
+                    StringComparison.Ordinal))
+                {
+                    return false;
+                }
                 return candidate.Revision > active.Request.Revision;
             }
 
-            // Never cancel an in-flight non-final draft for ordinary speech growth unless it has stalled.
             return candidate.Revision > active.Request.Revision &&
                 now - active.StartedAt >= DraftStallPreemptTimeout;
         }
@@ -501,8 +568,32 @@ namespace LiveCaptionsTranslator.models
             return trimmed.Length > 0 && Array.IndexOf(ClausePunctuation, trimmed[^1]) >= 0;
         }
 
+        private static string NormalizeNeutralPunctuation(string text)
+        {
+            return text.Trim().TrimEnd(NeutralTrailingPunctuation).Trim();
+        }
+
+        private static string BuildContextSignature(IReadOnlyList<TranslationContext> contexts)
+        {
+            if (contexts.Count == 0)
+                return string.Empty;
+            var builder = new StringBuilder();
+            foreach (var context in contexts)
+            {
+                builder.Append(context.SourceText.Length).Append(':').Append(context.SourceText).Append('|');
+                builder.Append(context.TranslatedText.Length).Append(':').Append(context.TranslatedText).Append('|');
+            }
+            return builder.ToString();
+        }
+
         private sealed record TrackedSentenceState(long SentenceId, int Revision, string Text, bool IsFinal);
         private sealed record ActiveRequestState(TranslationRequest Request, DateTimeOffset StartedAt);
+        private sealed record CompletedTranslationState(
+            string NormalizedSource,
+            string TranslatedText,
+            long ConfigurationVersion,
+            string ContextSignature,
+            long ElapsedMilliseconds);
 
         private sealed class PendingCaption
         {
