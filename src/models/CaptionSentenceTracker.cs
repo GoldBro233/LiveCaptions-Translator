@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.Text;
 
 using LiveCaptionsTranslator.utils;
@@ -12,10 +13,13 @@ public sealed class CaptionSentenceTracker
     public const int SoftSplitHardLimitBytes = 160;
     public const int SoftSplitHardPrefixBytes = 100;
 
-    private static readonly char[] ClausePunctuation = ",，、;；—".ToCharArray();
-    private static readonly char[] TrailingMatchPunctuation = ".?!。？！,，、;；—".ToCharArray();
+    private static readonly SearchValues<char> ClauseSearch = SearchValues.Create(",，、;；—");
+    private static readonly SearchValues<char> TrailingPunctSearch = SearchValues.Create(".?!。？！,，、;；—");
 
     private readonly List<TrackedSentence> previous = new();
+    private readonly List<TrackedSentence> nextBuffer = new();
+    private readonly List<(int Start, int Length)> ranges = new();
+    private readonly List<string?> normCache = new();
     private long nextId = 1;
 
     public void Reset()
@@ -26,156 +30,234 @@ public sealed class CaptionSentenceTracker
 
     public CaptionSnapshot Update(string text)
     {
-        var current = Split(text);
-        if (current.Count == 0)
+        ranges.Clear();
+        SplitRanges(text.AsSpan(), ranges);
+        int count = ranges.Count;
+        if (count == 0)
         {
             previous.Clear();
             return new CaptionSnapshot([], false);
         }
 
+        normCache.Clear();
+        for (int i = 0; i < count; i++) normCache.Add(null);
+
         int shift = 0;
-        bool sourceReset = previous.Count > 0 && !TryFindAlignmentShift(current, out shift);
+        bool sourceReset = previous.Count > 0 && !TryFindAlignmentShift(text, out shift);
 
-        var result = new List<CaptionSentence>(current.Count);
-        var next = new List<TrackedSentence>(current.Count);
+        var result = new List<CaptionSentence>(count);
+        nextBuffer.Clear();
 
-        for (int i = 0; i < current.Count; i++)
+        for (int i = 0; i < count; i++)
         {
-            string currentText = current[i];
+            var (start, len) = ranges[i];
+            ReadOnlySpan<char> span = text.AsSpan(start, len);
             int oldIndex = i + shift;
-            TrackedSentence? old = !sourceReset && oldIndex >= 0 && oldIndex < previous.Count ? previous[oldIndex] : null;
+            bool hasOld = !sourceReset && oldIndex >= 0 && oldIndex < previous.Count;
 
-            bool isFinal = i < current.Count - 1 ||
-                (currentText.Length > 0 && Array.IndexOf(TextUtil.PUNC_EOS, currentText[^1]) >= 0);
-            long id = old?.Id ?? nextId++;
-            bool textChanged = old == null || !string.Equals(old.Text, currentText, StringComparison.Ordinal);
-            int revision = old == null ? 1 : (textChanged ? old.Revision + 1 : old.Revision);
+            bool isFinal = i < count - 1 || (len > 0 && TextUtil.EosSearch.Contains(span[^1]));
+            long id;
+            int revision;
+            bool textChanged;
+            string currentText;
+            string? norm;
 
-            result.Add(new CaptionSentence(id, revision, currentText, isFinal, textChanged || old!.IsFinal != isFinal));
-            next.Add(new TrackedSentence(id, revision, currentText, isFinal));
+            if (hasOld)
+            {
+                var old = previous[oldIndex];
+                id = old.Id;
+                textChanged = !span.SequenceEqual(old.Text.AsSpan());
+                revision = textChanged ? old.Revision + 1 : old.Revision;
+                currentText = textChanged ? span.ToString() : old.Text;
+                norm = textChanged ? normCache[i] : old.Normalized;
+                result.Add(new CaptionSentence(id, revision, currentText, isFinal, textChanged || old.IsFinal != isFinal));
+            }
+            else
+            {
+                id = nextId++;
+                revision = 1;
+                currentText = span.ToString();
+                norm = normCache[i];
+                result.Add(new CaptionSentence(id, revision, currentText, isFinal, true));
+            }
+            nextBuffer.Add(new TrackedSentence(id, revision, currentText, norm, isFinal));
         }
 
         previous.Clear();
-        previous.AddRange(next);
+        previous.AddRange(nextBuffer);
         return new CaptionSnapshot(result, sourceReset);
     }
 
-    private bool TryFindAlignmentShift(IReadOnlyList<string> current, out int bestShift)
+    private bool TryFindAlignmentShift(string text, out int bestShift)
     {
         bestShift = 0;
         int bestScore = 0;
+        int prevCount = previous.Count, currCount = ranges.Count;
 
-        for (int shift = -current.Count + 1; shift < previous.Count; shift++)
+        // Probe exact-match anchor shift first so branch-and-bound immediately gets a tight lower bound.
+        int anchorShift = int.MinValue;
+        int probeLimit = Math.Min(currCount, 2);
+        for (int ci = 0; ci < probeLimit && anchorShift == int.MinValue; ci++)
         {
-            int score = 0;
-            for (int i = 0; i < current.Count; i++)
+            var (st, ln) = ranges[ci];
+            ReadOnlySpan<char> cSpan = text.AsSpan(st, ln);
+            for (int pi = 0; pi < prevCount; pi++)
             {
-                int oldIndex = i + shift;
-                if (oldIndex >= 0 && oldIndex < previous.Count)
-                    score += ScorePair(previous[oldIndex].Text, current[i]);
+                if (cSpan.SequenceEqual(previous[pi].Text.AsSpan()))
+                {
+                    anchorShift = pi - ci;
+                    EvalShift(text, anchorShift, ref bestShift, ref bestScore);
+                    break;
+                }
             }
-            if (score <= 0)
-                continue;
-            if (score > bestScore || (score == bestScore &&
-                ((shift >= 0) != (bestShift >= 0) ? shift >= 0 : Math.Abs(shift) < Math.Abs(bestShift))))
-            {
-                bestScore = score;
-                bestShift = shift;
-            }
+        }
+
+        int maxDist = Math.Max(prevCount - 1, currCount - 1);
+        for (int dist = 0; dist <= maxDist; dist++)
+        {
+            if (dist < prevCount && dist != anchorShift) EvalShift(text, dist, ref bestShift, ref bestScore);
+            if (dist > 0 && dist < currCount && -dist != anchorShift) EvalShift(text, -dist, ref bestShift, ref bestScore);
         }
         return bestScore > 0;
     }
 
-    private static int ScorePair(string prev, string curr)
+    private void EvalShift(string text, int shift, ref int bestShift, ref int bestScore)
     {
-        if (string.Equals(prev, curr, StringComparison.Ordinal))
-            return 1000;
-        string p = prev.Trim().TrimEnd(TrailingMatchPunctuation).Trim().ToLowerInvariant();
-        string c = curr.Trim().TrimEnd(TrailingMatchPunctuation).Trim().ToLowerInvariant();
-        if (p.Length == 0 || c.Length == 0)
-            return 0;
-        if (string.Equals(p, c, StringComparison.Ordinal))
-            return 500;
+        int start = Math.Max(0, -shift);
+        int end = Math.Min(ranges.Count, previous.Count - shift);
+        int overlap = end - start;
+        if (overlap <= 0 || overlap * 1000 < bestScore) return;
+
+        int score = 0;
+        for (int i = start; i < end; i++)
+        {
+            int maxRemaining = (end - 1 - i) * 1000;
+            int minNeeded = bestScore - score - maxRemaining;
+            score += ScorePair(text, i + shift, i, minNeeded);
+            if (score + maxRemaining < bestScore) return;
+        }
+        if (score <= 0) return;
+
+        if (score > bestScore || (score == bestScore &&
+            ((shift >= 0) != (bestShift >= 0) ? shift >= 0 : Math.Abs(shift) < Math.Abs(bestShift))))
+        {
+            bestScore = score;
+            bestShift = shift;
+        }
+    }
+
+    private int ScorePair(string text, int prevIdx, int currIdx, int minNeeded)
+    {
+        var prev = previous[prevIdx];
+        var (start, len) = ranges[currIdx];
+        ReadOnlySpan<char> currSpan = text.AsSpan(start, len);
+        if (currSpan.SequenceEqual(prev.Text.AsSpan())) return 1000;
+        if (minNeeded > 500) return 0;
+
+        string p = prev.Normalized ?? Normalize(prev.Text.AsSpan());
+        if (prev.Normalized == null) previous[prevIdx] = prev with { Normalized = p };
+        string c = normCache[currIdx] ??= Normalize(currSpan);
+
+        if (p.Length == 0 || c.Length == 0) return 0;
+        if (string.Equals(p, c, StringComparison.Ordinal)) return 500;
+        if (minNeeded > 250) return 0;
         if (IsPrefixRelated(p, c) || IsPrefixRelated(c, p))
             return 150 + (int)((double)Math.Min(p.Length, c.Length) / Math.Max(p.Length, c.Length) * 100);
-        double sim = TextUtil.Similarity(p, c);
+        if (minNeeded > 200) return 0;
+        double sim = TextUtil.Similarity(p.AsSpan(), c.AsSpan(), TextUtil.SIM_THRESHOLD);
         return sim >= TextUtil.SIM_THRESHOLD ? 100 + (int)(sim * 100) : 0;
+    }
+
+    private static string Normalize(ReadOnlySpan<char> span)
+    {
+        span = span.Trim();
+        while (span.Length > 0 && TrailingPunctSearch.Contains(span[^1]))
+            span = span[..^1];
+        span = span.Trim();
+        return span.Length == 0 ? "" : span.ToString().ToLowerInvariant();
     }
 
     private static bool IsPrefixRelated(string shorter, string longer)
     {
-        if (shorter.Length > longer.Length || !longer.StartsWith(shorter, StringComparison.Ordinal))
-            return false;
-        if (shorter.Length == longer.Length)
-            return true;
-        if (shorter.Length == 1)
-            return TextUtil.isCJChar(shorter[0]) || char.IsWhiteSpace(longer[1]);
+        if (shorter.Length > longer.Length || !longer.StartsWith(shorter, StringComparison.Ordinal)) return false;
+        if (shorter.Length == longer.Length) return true;
+        if (shorter.Length == 1) return TextUtil.isCJChar(shorter[0]) || char.IsWhiteSpace(longer[1]);
         char nextChar = longer[shorter.Length];
         return TextUtil.isCJChar(shorter[^1]) || TextUtil.isCJChar(nextChar) || !char.IsLetterOrDigit(nextChar) || shorter.Length >= 3;
     }
 
-    private static List<string> Split(string text)
+    private static void SplitRanges(ReadOnlySpan<char> full, List<(int Start, int Length)> output)
     {
-        var result = new List<string>();
-        if (string.IsNullOrWhiteSpace(text))
-            return result;
+        int offset = 0;
+        while (offset < full.Length && char.IsWhiteSpace(full[offset])) offset++;
+        int end = full.Length;
+        while (end > offset && char.IsWhiteSpace(full[end - 1])) end--;
+        if (offset >= end) return;
 
-        int start = 0;
-        for (int i = 0; i < text.Length; i++)
+        while (offset < end)
         {
-            if (Array.IndexOf(TextUtil.PUNC_EOS, text[i]) < 0)
-                continue;
-            AppendWithSoftSplits(text[start..(i + 1)].Trim(), result);
-            start = i + 1;
+            int relEos = full[offset..end].IndexOfAny(TextUtil.EosSearch);
+            int segEnd = relEos < 0 ? end : offset + relEos + 1;
+            AppendTrimmedWithSoftSplits(full, offset, segEnd, output);
+            offset = segEnd;
+            while (offset < end && char.IsWhiteSpace(full[offset])) offset++;
         }
-        AppendWithSoftSplits(text[start..].Trim(), result);
-        return result;
     }
 
-    private static void AppendWithSoftSplits(string remaining, List<string> output)
+    private static void AppendTrimmedWithSoftSplits(ReadOnlySpan<char> full, int start, int end, List<(int Start, int Length)> output)
     {
-        while (Encoding.UTF8.GetByteCount(remaining) >= SoftSplitMinTotalBytes)
-        {
-            int split = FindSplitIndex(remaining, SoftSplitMinPrefixBytes, hardBoundary: false);
-            if (split < 0 && Encoding.UTF8.GetByteCount(remaining) >= SoftSplitHardLimitBytes)
-                split = FindSplitIndex(remaining, SoftSplitHardPrefixBytes, hardBoundary: true);
-            if (split < 0)
-                break;
+        while (start < end && char.IsWhiteSpace(full[start])) start++;
+        while (end > start && char.IsWhiteSpace(full[end - 1])) end--;
+        if (start >= end) return;
 
-            string prefix = remaining[..split].Trim();
-            string tail = remaining[split..].Trim();
-            if (prefix.Length == 0 || tail.Length == 0)
-                break;
-            output.Add(prefix);
-            remaining = tail;
+        int len = end - start;
+        if (len * 3 < SoftSplitMinTotalBytes)
+        {
+            output.Add((start, len));
+            return;
         }
-        if (remaining.Length > 0)
-            output.Add(remaining);
+
+        ReadOnlySpan<char> rem = full[start..end];
+        int totalBytes = Encoding.UTF8.GetByteCount(rem);
+        while (totalBytes >= SoftSplitMinTotalBytes)
+        {
+            int split = FindSplitIndex(rem, totalBytes, SoftSplitMinPrefixBytes, hardBoundary: false);
+            if (split < 0 && totalBytes >= SoftSplitHardLimitBytes)
+                split = FindSplitIndex(rem, totalBytes, SoftSplitHardPrefixBytes, hardBoundary: true);
+            if (split < 0) break;
+
+            int pEnd = start + split;
+            while (pEnd > start && char.IsWhiteSpace(full[pEnd - 1])) pEnd--;
+            int tStart = start + split;
+            while (tStart < end && char.IsWhiteSpace(full[tStart])) tStart++;
+            if (pEnd <= start || tStart >= end) break;
+
+            output.Add((start, pEnd - start));
+            start = tStart;
+            rem = full[start..end];
+            totalBytes = Encoding.UTF8.GetByteCount(rem);
+        }
+        if (start < end) output.Add((start, end - start));
     }
 
-    private static int FindSplitIndex(string text, int minPrefixBytes, bool hardBoundary)
+    private static int FindSplitIndex(ReadOnlySpan<char> text, int totalBytes, int minPrefixBytes, bool hardBoundary)
     {
-        int totalBytes = Encoding.UTF8.GetByteCount(text);
         int prefixBytes = 0;
         for (int i = 0; i < text.Length; i++)
         {
-            prefixBytes += Encoding.UTF8.GetByteCount(text, i, 1);
-            if (prefixBytes < minPrefixBytes)
-                continue;
-            bool match = hardBoundary
-                ? char.IsWhiteSpace(text[i]) || TextUtil.isCJChar(text[i])
-                : Array.IndexOf(ClausePunctuation, text[i]) >= 0;
-            if (!match)
-                continue;
-            if (totalBytes - prefixBytes < SoftSplitMinTailBytes)
-                break;
+            char ch = text[i];
+            prefixBytes += TextUtil.CharUtf8Bytes(ch);
+            if (prefixBytes < minPrefixBytes) continue;
+            bool match = hardBoundary ? char.IsWhiteSpace(ch) || TextUtil.isCJChar(ch) : ClauseSearch.Contains(ch);
+            if (!match) continue;
+            if (totalBytes - prefixBytes < SoftSplitMinTailBytes) break;
 
-            int pos = hardBoundary && char.IsWhiteSpace(text[i]) ? i : i + 1;
+            int pos = hardBoundary && char.IsWhiteSpace(ch) ? i : i + 1;
             if (Encoding.UTF8.GetByteCount(text[pos..].Trim()) >= SoftSplitMinTailBytes)
                 return pos;
         }
         return -1;
     }
 
-    private sealed record TrackedSentence(long Id, int Revision, string Text, bool IsFinal);
-}
+    private record struct TrackedSentence(long Id, int Revision, string Text, string? Normalized, bool IsFinal);
+}
