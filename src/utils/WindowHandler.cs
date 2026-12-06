@@ -14,7 +14,7 @@ public static class WindowHandler
             return Rect.Empty;
         setting.WindowBounds[window.GetType().Name] = Regex.Replace(
             window.RestoreBounds.ToString(CultureInfo.InvariantCulture), @"(\d+\.\d{1})\d+", "$1");
-        setting.Save();
+        setting.ScheduleSave();
         return window.RestoreBounds;
     }
 

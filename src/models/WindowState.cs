@@ -17,7 +17,7 @@ public abstract class WindowStateBase : INotifyPropertyChanged
     public void OnPropertyChanged([CallerMemberName] string propName = "")
     {
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propName));
-        Translator.Setting?.Save();
+        Translator.Setting?.ScheduleSave();
     }
 }
 

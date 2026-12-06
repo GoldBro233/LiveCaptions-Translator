@@ -29,6 +29,7 @@ public static class Translator
     private static long? lastSentenceId;
     private static int lastRevision;
     private static string lastText = "";
+    private static string lastRawCaption = "";
 
     public static AutomationElement? Window { get; set; }
     public static Caption Caption { get; }
@@ -54,7 +55,7 @@ public static class Translator
             FirstUseFlag = true;
         Caption = Caption.GetInstance();
         Setting = Setting.Load();
-        Setting.ActiveChangeHandler = affects => { Setting.Save(); if (affects) ConfigurationChanged(); };
+        Setting.ActiveChangeHandler = affects => { Setting.ScheduleSave(); if (affects) ConfigurationChanged(); };
         taskQueue.Updated += u => updateChannel.Writer.TryWrite(u);
         _ = Task.Run(ProcessUpdatesLoopAsync);
         initialized = true;
@@ -95,24 +96,38 @@ public static class Translator
 
             if (!string.IsNullOrWhiteSpace(fullText))
             {
-                fullText = NormalizeCaption(fullText);
-                var snapshot = sentenceTracker.Update(fullText);
-                if (snapshot.SourceReset)
+                if (string.Equals(fullText, lastRawCaption, StringComparison.Ordinal))
                 {
-                    BeginNewSession(clearContexts: true);
-                    snapshot = sentenceTracker.Update(fullText);
+                    if (scheduler.HasPendingWork)
+                    {
+                        scheduler.PromotePausedSentence(DateTimeOffset.UtcNow);
+                        TrySubmitNext();
+                    }
                 }
-                if (snapshot.Sentences.Count > 0)
+                else
                 {
-                    var now = DateTimeOffset.UtcNow;
-                    var latest = snapshot.Sentences[^1];
-                    bool changed = scheduler.SetCurrentSentence(latest.Id);
-                    if (changed) ResetDisplayThrottle(resetRendered: true);
-                    UpdateOriginalDisplay(snapshot, latest, changed);
-                    foreach (var s in snapshot.Sentences.Where(s => s.Changed))
-                        scheduler.ScheduleSentence(s, now);
-                    scheduler.PromotePausedSentence(now);
-                    TrySubmitNext();
+                    string rawText = fullText;
+                    lastRawCaption = rawText;
+                    fullText = NormalizeCaption(fullText);
+                    var snapshot = sentenceTracker.Update(fullText);
+                    if (snapshot.SourceReset)
+                    {
+                        BeginNewSession(clearContexts: true);
+                        lastRawCaption = rawText;
+                        snapshot = sentenceTracker.Update(fullText);
+                    }
+                    if (snapshot.Sentences.Count > 0)
+                    {
+                        var now = DateTimeOffset.UtcNow;
+                        var latest = snapshot.Sentences[^1];
+                        bool changed = scheduler.SetCurrentSentence(latest.Id);
+                        if (changed) ResetDisplayThrottle(resetRendered: true);
+                        UpdateOriginalDisplay(snapshot, latest, changed);
+                        foreach (var s in snapshot.Sentences)
+                            if (s.Changed) scheduler.ScheduleSentence(s, now);
+                        scheduler.PromotePausedSentence(now);
+                        TrySubmitNext();
+                    }
                 }
             }
             lifetime.Token.WaitHandle.WaitOne(25);
@@ -128,6 +143,7 @@ public static class Translator
         updateChannel.Writer.TryComplete();
         taskQueue.CancelAll();
         BeginNewSession(clearContexts: false);
+        Setting.FlushPendingSave();
     }
 
     private static void TrySubmitNext()
@@ -376,6 +392,7 @@ public static class Translator
 
     private static void BeginNewSession(bool clearContexts)
     {
+        lastRawCaption = "";
         ResetDisplayThrottle(resetRendered: true);
         scheduler.ResetSession();
         sentenceTracker.Reset();

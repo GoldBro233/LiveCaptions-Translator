@@ -140,9 +140,9 @@ public class Caption : INotifyPropertyChanged
         string previous = textType == TextType.Translation
             ? RegexPatterns.NoticePrefix().Replace(sb.ToString(), "")
             : sb.ToString();
-        if (previous.Length > 0 && Array.IndexOf(TextUtil.PUNC_EOS, previous[^1]) < 0)
+        if (previous.Length > 0 && !TextUtil.EosSearch.Contains(previous[^1]))
             previous += TextUtil.isCJChar(previous[^1]) ? "。" : ".";
-        if (previous.Length > 0 && Encoding.UTF8.GetByteCount(previous[^1].ToString()) < 2)
+        if (previous.Length > 0 && previous[^1] < 0x80)
             previous += " ";
         return previous;
     }

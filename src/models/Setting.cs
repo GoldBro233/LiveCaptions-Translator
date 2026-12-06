@@ -40,6 +40,9 @@ public class Setting : INotifyPropertyChanged
     private Dictionary<string, int> configIndices;
     private TranslationSettingsSnapshot? cachedSnapshot;
     private long cachedSnapshotVersion = -1;
+    private readonly object saveLock = new();
+    private Timer? saveTimer;
+    private volatile bool savePending;
 
     [JsonIgnore] public long ConfigurationVersion { get; private set; }
     [JsonIgnore] internal Action<bool>? ActiveChangeHandler { get; set; }
@@ -143,8 +146,34 @@ public class Setting : INotifyPropertyChanged
 
     public void Save(string jsonPath)
     {
-        using var fs = File.Open(jsonPath, FileMode.Create, FileAccess.Write, FileShare.Read);
-        JsonSerializer.Serialize(fs, this, JsonOptions);
+        lock (saveLock)
+        {
+            using var fs = File.Open(jsonPath, FileMode.Create, FileAccess.Write, FileShare.Read);
+            JsonSerializer.Serialize(fs, this, JsonOptions);
+        }
+    }
+
+    internal void ScheduleSave()
+    {
+        savePending = true;
+        lock (saveLock)
+        {
+            saveTimer ??= new Timer(_ => FlushPendingSave(), null, Timeout.Infinite, Timeout.Infinite);
+            saveTimer.Change(150, Timeout.Infinite);
+        }
+    }
+
+    internal void FlushPendingSave()
+    {
+        if (!savePending) return;
+        lock (saveLock)
+        {
+            if (!savePending) return;
+            savePending = false;
+            saveTimer?.Change(Timeout.Infinite, Timeout.Infinite);
+            try { Save(FILENAME); }
+            catch { }
+        }
     }
 
     internal void NotifyConfigChanged(TranslateAPIConfig? changed = null)
