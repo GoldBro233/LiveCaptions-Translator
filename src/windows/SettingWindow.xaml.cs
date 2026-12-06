@@ -1,6 +1,6 @@
 using System.Windows;
 using System.Windows.Controls;
-using System.Windows.Input;
+using System.Windows.Data;
 using System.Windows.Media;
 using Wpf.Ui.Appearance;
 using Wpf.Ui.Controls;
@@ -8,220 +8,400 @@ using Wpf.Ui.Controls;
 using LiveCaptionsTranslator.apis;
 using LiveCaptionsTranslator.models;
 using Button = Wpf.Ui.Controls.Button;
-using TextBlock = Wpf.Ui.Controls.TextBlock;
 using ComboBox = System.Windows.Controls.ComboBox;
+using TextBlock = Wpf.Ui.Controls.TextBlock;
+using TextBox = Wpf.Ui.Controls.TextBox;
 
 namespace LiveCaptionsTranslator
 {
     public partial class SettingWindow : FluentWindow
     {
-        private System.Windows.Controls.Button currentSelected;
-        private Dictionary<string, FrameworkElement> sectionReferences;
+        private enum FieldKind { Text, Number, Toggle, Combo, EditableCombo, LMStudioModel }
+
+        private sealed record FieldSpec(
+            int Row,
+            int Col,
+            string Label,
+            string Property,
+            FieldKind Kind = FieldKind.Text,
+            double Width = 200,
+            int ColSpan = 1,
+            string? Info = null,
+            double InfoWidth = 250,
+            (string Label, string Value)[]? Options = null);
+
+        private static readonly (string Api, FieldSpec[] Fields)[] ApiSchemas =
+        [
+            ("Ollama", [
+                new(0, 0, "Model Name", "ModelName", Width: 130),
+                new(1, 0, "Temperature", "Temperature", FieldKind.Number, Width: 130),
+                new(0, 1, "API Url", "ApiUrl", Info: "No need to explicitly add `api/chat` suffix.", InfoWidth: 170),
+            ]),
+            ("LMStudio", [
+                new(0, 0, "Model Name", "ModelName", FieldKind.LMStudioModel, Width: 250, ColSpan: 2),
+                new(1, 0, "Temperature", "Temperature", FieldKind.Number, Width: 130),
+                new(1, 1, "API Url (Base)", "ApiUrl", Info: "Base URL ending with `api/v1`. Chat endpoint and models are appended automatically."),
+            ]),
+            ("OpenAI", [
+                new(0, 0, "Model Name", "ModelName", Width: 130),
+                new(1, 0, "Temperature", "Temperature", FieldKind.Number, Width: 130),
+                new(0, 1, "API URL (Base)", "ApiUrl", Info: "Use a Base URL ending with `/v1`. The selected protocol appends `/chat/completions` or `/responses` automatically. Streaming still requires endpoint support.", InfoWidth: 300),
+                new(1, 1, "API Key", "ApiKey"),
+                new(2, 0, "Protocol", "Protocol", FieldKind.Combo, Options: [("Chat Completions", "ChatCompletions"), ("Responses", "Responses")]),
+                new(2, 1, "Streaming", "Stream", FieldKind.Toggle, Width: 100),
+            ]),
+            ("OpenRouter", [
+                new(0, 0, "Model Name", "ModelName", Width: 130),
+                new(1, 0, "Temperature", "Temperature", FieldKind.Number, Width: 130),
+                new(0, 1, "API Key", "ApiKey"),
+            ]),
+            ("DeepL", [
+                new(0, 0, "API Url", "ApiUrl"),
+                new(1, 0, "API Key", "ApiKey"),
+            ]),
+            ("Youdao", [
+                new(0, 0, "API Url", "ApiUrl"),
+                new(1, 0, "APP Key", "AppKey"),
+                new(1, 1, "APP Secret", "AppSecret"),
+            ]),
+            ("MTranServer", [
+                new(0, 0, "Source Language", "SourceLanguage", FieldKind.EditableCombo, Width: 130,
+                    Options: [("en", "en"), ("ja", "ja"), ("fr", "fr"), ("ko", "ko"), ("de", "de")]),
+                new(0, 1, "API Url", "ApiUrl"),
+                new(1, 1, "API Key", "ApiKey"),
+            ]),
+            ("Baidu", [
+                new(0, 0, "API Url", "ApiUrl"),
+                new(1, 0, "APP ID", "AppId"),
+                new(1, 1, "APP Secret", "AppSecret"),
+            ]),
+            ("LibreTranslate", [
+                new(0, 0, "API Url", "ApiUrl"),
+                new(1, 0, "API Key", "ApiKey"),
+            ]),
+        ];
+
+        private readonly Dictionary<string, FrameworkElement> sections = new();
+        private readonly Dictionary<string, TextBlock> indexLabels = new();
+        private readonly Dictionary<string, Flyout> deleteFlyouts = new();
+        private Button? currentSelected;
 
         public SettingWindow()
         {
             InitializeComponent();
             ApplicationThemeManager.ApplySystemTheme();
             DataContext = Translator.Setting;
+            BuildSections();
 
-            Loaded += (sender, args) =>
+            Loaded += (_, _) =>
             {
                 SystemThemeWatcher.Watch(this, WindowBackdropType.Mica, true);
-                Initialize();
-                SelectButton(PromptButton);
+                foreach (var (api, _) in ApiSchemas)
+                    UpdateIndexDisplay(api);
+                if (NavPanel.Children[0] is Button first)
+                    SelectButton(first);
             };
         }
 
-        private void Initialize()
+        private void BuildSections()
         {
-            sectionReferences = new Dictionary<string, FrameworkElement>
+            sections["Prompt"] = PromptSection;
+            NavPanel.Children.Add(CreateNavButton("Prompt", SymbolRegular.DocumentCatchUp16, isFirst: true));
+
+            foreach (var (api, fields) in ApiSchemas)
             {
-                { "General", ContentPanel },
-                { "Prompt", PromptSection }
+                NavPanel.Children.Add(CreateNavButton(api, null, isFirst: false));
+                var section = CreateApiSection(api, fields);
+                sections[api] = section;
+                AllSettings.Children.Add(section);
+            }
+        }
+
+        private Button CreateNavButton(string tag, SymbolRegular? icon, bool isFirst)
+        {
+            var panel = new StackPanel { Orientation = Orientation.Horizontal };
+            if (icon.HasValue)
+                panel.Children.Add(new SymbolIcon { Margin = new Thickness(0, 0, 10, 0), Symbol = icon.Value });
+            panel.Children.Add(new TextBlock { VerticalAlignment = VerticalAlignment.Center, Text = tag });
+
+            var button = new Button
+            {
+                Margin = new Thickness(10, isFirst ? 10 : 5, 5, 0),
+                Padding = new Thickness(10),
+                HorizontalAlignment = HorizontalAlignment.Stretch,
+                HorizontalContentAlignment = HorizontalAlignment.Left,
+                Background = Brushes.Transparent,
+                Content = panel,
+                Tag = tag
             };
-
-            foreach (var apiName in TranslateAPI.TRANSLATE_FUNCTIONS.Keys.Where(apiName =>
-                         !TranslateAPI.NO_CONFIG_APIS.Contains(apiName)))
-            {
-                sectionReferences[apiName] = FindName($"{apiName}Section") as StackPanel;
-                UpdateIndexDisplay(apiName, Translator.Setting.ConfigIndices[apiName]);
-            }
-        }
-
-        private void NewButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button button)
-            {
-                string apiName = button.Tag as string;
-                var configs = Translator.Setting.Configs[apiName];
-                var configIndex = Translator.Setting.ConfigIndices[apiName];
-
-                var type = Type.GetType($"LiveCaptionsTranslator.models.{apiName}Config");
-                var config = Activator.CreateInstance(type) as TranslateAPIConfig;
-                if (config != null)
-                    config.Owner = Translator.Setting;
-                configs.Insert(configIndex + 1, config);
-                SwitchConfig(apiName, configIndex + 1);
-
-                Translator.Setting.OnPropertyChanged("Configs");
-            }
-        }
-
-        private void DeleteButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button button)
-            {
-                string apiName = button.Tag as string;
-                var configs = Translator.Setting.Configs[apiName];
-                var configIndex = Translator.Setting.ConfigIndices[apiName];
-
-                if (configs.Count <= 1)
-                {
-                    (FindName($"{apiName}DeleteFlyout") as Flyout)?.Show();
-                    return;
-                }
-                configs.RemoveAt(configIndex);
-                SwitchConfig(apiName, Math.Max(0, Math.Min(configs.Count - 1, configIndex)));
-
-                Translator.Setting.OnPropertyChanged("Configs");
-            }
-        }
-
-        private void PriorButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button button)
-            {
-                string apiName = button.Tag as string;
-                var configIndex = Translator.Setting.ConfigIndices[apiName];
-                SwitchConfig(apiName, configIndex - 1);
-            }
-        }
-
-        private void NextButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button button)
-            {
-                string apiName = button.Tag as string;
-                var configIndex = Translator.Setting.ConfigIndices[apiName];
-                SwitchConfig(apiName, configIndex + 1);
-            }
-        }
-
-        private void NavigationButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is System.Windows.Controls.Button button)
+            button.Click += (_, _) =>
             {
                 SelectButton(button);
-                string targetSection = button.Tag.ToString();
-                if (sectionReferences.TryGetValue(targetSection, out FrameworkElement element))
-                    element.BringIntoView();
-            }
+                if (sections.TryGetValue(tag, out var target))
+                    target.BringIntoView();
+            };
+            return button;
         }
 
-        private void OpenAIAPIUrlInfo_MouseEnter(object sender, MouseEventArgs e)
+        private StackPanel CreateApiSection(string api, FieldSpec[] fields)
         {
-            OpenAIAPIUrlInfoFlyout.Show();
+            var indexText = new TextBlock { VerticalAlignment = VerticalAlignment.Center, Text = "1/1" };
+            indexLabels[api] = indexText;
+
+            var left = new StackPanel { HorizontalAlignment = HorizontalAlignment.Left, Orientation = Orientation.Horizontal };
+            left.Children.Add(new TextBlock { Margin = new Thickness(0, 0, 10, 0), VerticalAlignment = VerticalAlignment.Center, FontWeight = FontWeights.Bold, Text = "Current Config: " });
+            left.Children.Add(CreateActionButton(null, SymbolRegular.ChevronLeft12, new Thickness(0, 0, 10, 0), new Thickness(8, 4, 8, 4), () => SwitchConfig(api, Translator.Setting.ConfigIndices[api] - 1)));
+            left.Children.Add(indexText);
+            left.Children.Add(CreateActionButton(null, SymbolRegular.ChevronRight12, new Thickness(10, 0, 0, 0), new Thickness(8, 4, 8, 4), () => SwitchConfig(api, Translator.Setting.ConfigIndices[api] + 1)));
+
+            var deleteFlyout = new Flyout { Content = new System.Windows.Controls.TextBlock { Width = 120, Text = "You must keep at least one config.", TextWrapping = TextWrapping.Wrap } };
+            deleteFlyouts[api] = deleteFlyout;
+
+            var right = new StackPanel { HorizontalAlignment = HorizontalAlignment.Right, Orientation = Orientation.Horizontal };
+            right.Children.Add(CreateActionButton("New", null, new Thickness(0, 0, 10, 0), null, () => AddConfig(api)));
+            right.Children.Add(CreateActionButton("Delete", null, new Thickness(0, 0, -10, 0), null, () => DeleteConfig(api)));
+            right.Children.Add(deleteFlyout);
+
+            var header = new Grid { Margin = new Thickness(15, 0, 15, 10) };
+            header.Children.Add(left);
+            header.Children.Add(right);
+
+            var grid = new Grid();
+            int maxRow = fields.Max(f => f.Row);
+            int maxCol = fields.Max(f => f.Col + f.ColSpan - 1);
+            for (int r = 0; r <= maxRow; r++)
+                grid.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+            for (int c = 0; c <= maxCol; c++)
+                grid.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+
+            foreach (var f in fields)
+                grid.Children.Add(CreateFieldControl(api, f));
+
+            var body = new StackPanel();
+            body.Children.Add(header);
+            body.Children.Add(new Separator { Margin = new Thickness(0, 0, 0, 10) });
+            body.Children.Add(grid);
+
+            var section = new StackPanel { Margin = new Thickness(20) };
+            section.Children.Add(new TextBlock { Margin = new Thickness(10), FontSize = 20, FontWeight = FontWeights.Medium, Text = api });
+            section.Children.Add(new Card { Padding = new Thickness(15), Content = body });
+            return section;
         }
 
-        private void OpenAIAPIUrlInfo_MouseLeave(object sender, MouseEventArgs e)
+        private StackPanel CreateFieldControl(string api, FieldSpec spec)
         {
-            OpenAIAPIUrlInfoFlyout.Hide();
-        }
-
-        private void OllamaAPIUrlInfo_MouseEnter(object sender, MouseEventArgs e)
-        {
-            OllamaAPIUrlInfoFlyout.Show();
-        }
-
-        private void OllamaAPIUrlInfo_MouseLeave(object sender, MouseEventArgs e)
-        {
-            OllamaAPIUrlInfoFlyout.Hide();
-        }
-
-        private void LMStudioAPIUrlInfo_MouseEnter(object sender, MouseEventArgs e)
-        {
-            LMStudioAPIUrlInfoFlyout.Show();
-        }
-
-        private void LMStudioAPIUrlInfo_MouseLeave(object sender, MouseEventArgs e)
-        {
-            LMStudioAPIUrlInfoFlyout.Hide();
-        }
-
-        private async void LoadModelsButton_Click(object sender, RoutedEventArgs e)
-        {
-            if (sender is Button button && button.Tag is string apiName && apiName == "LMStudio")
+            var binding = new Binding($"[{api}].{spec.Property}")
             {
-                string baseUrl = (Translator.Setting["LMStudio"] as LMStudioConfig)?.ApiUrl ?? "";
+                Mode = BindingMode.TwoWay,
+                UpdateSourceTrigger = UpdateSourceTrigger.PropertyChanged
+            };
 
-                if (string.IsNullOrWhiteSpace(baseUrl))
-                {
-                    System.Windows.MessageBox.Show("Please set the API URL first.", "Load Models", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
-                    return;
-                }
+            var container = new StackPanel { Margin = new Thickness(15, spec.Row == 0 ? 0 : 10, 0, 0) };
+            Grid.SetRow(container, spec.Row);
+            Grid.SetColumn(container, spec.Col);
+            if (spec.ColSpan > 1)
+                Grid.SetColumnSpan(container, spec.ColSpan);
 
-                button.IsEnabled = false;
-                try
+            var labelRow = new StackPanel { VerticalAlignment = VerticalAlignment.Center, Orientation = Orientation.Horizontal };
+            labelRow.Children.Add(new TextBlock { Margin = new Thickness(2.5, 0, 0, 5), Text = spec.Label });
+            if (spec.Info != null)
+            {
+                var flyout = new Flyout { Content = new TextBlock { Width = spec.InfoWidth, Text = spec.Info, TextWrapping = TextWrapping.Wrap } };
+                var infoBtn = new System.Windows.Controls.Button
                 {
-                    var models = await ModelsApiService.FetchModelsAsync(apiName, baseUrl);
-                    var comboBox = FindName($"{apiName}ModelComboBox") as ComboBox;
-                    if (comboBox != null)
-                    {
-                        comboBox.ItemsSource = models;
-                        if (models.Count > 0)
-                            System.Windows.MessageBox.Show($"Loaded {models.Count} model(s).", "Load Models", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Information);
-                        else
-                            System.Windows.MessageBox.Show("No models found or unable to connect. Check that the server is running.", "Load Models", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
-                    }
-                }
-                finally
-                {
-                    button.IsEnabled = true;
-                }
+                    Width = 15,
+                    Height = 15,
+                    Margin = new Thickness(-5, -3, 0, 0),
+                    Padding = new Thickness(0),
+                    Background = Brushes.Transparent,
+                    BorderThickness = new Thickness(0),
+                    Content = new SymbolIcon { Symbol = SymbolRegular.Info16 }
+                };
+                infoBtn.MouseEnter += (_, _) => flyout.Show();
+                infoBtn.MouseLeave += (_, _) => flyout.Hide();
+                labelRow.Children.Add(flyout);
+                labelRow.Children.Add(infoBtn);
             }
+            container.Children.Add(labelRow);
+
+            UIElement editor = spec.Kind switch
+            {
+                FieldKind.Number => CreateNumberBox(spec.Width, binding),
+                FieldKind.Toggle => CreateToggle(spec.Width, binding),
+                FieldKind.Combo or FieldKind.EditableCombo => CreateComboBox(spec, binding),
+                FieldKind.LMStudioModel => CreateLMStudioModelEditor(spec.Width, binding),
+                _ => CreateTextBox(spec.Width, binding)
+            };
+            container.Children.Add(editor);
+            return container;
         }
 
-        private void LMStudioModelComboBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private static TextBox CreateTextBox(double width, Binding binding)
         {
-            if (e.AddedItems.Count > 0 && e.AddedItems[0] is ModelsApiService.ModelInfo mi)
+            var box = new TextBox { Width = width, Height = 30, Padding = new Thickness(10, 4, 10, 7), FontSize = 13.3 };
+            box.SetBinding(System.Windows.Controls.TextBox.TextProperty, binding);
+            return box;
+        }
+
+        private static NumberBox CreateNumberBox(double width, Binding binding)
+        {
+            var box = new NumberBox
             {
-                var config = Translator.Setting["LMStudio"] as LMStudioConfig;
-                if (config != null)
+                Width = width,
+                Height = 30,
+                Padding = new Thickness(10, 4, 10, 7),
+                ClearButtonEnabled = false,
+                FontSize = 13.3,
+                LargeChange = 1,
+                Maximum = 2,
+                Minimum = 0,
+                SmallChange = 0.1
+            };
+            box.SetBinding(NumberBox.ValueProperty, binding);
+            return box;
+        }
+
+        private static ToggleSwitch CreateToggle(double width, Binding binding)
+        {
+            var toggle = new ToggleSwitch { Width = width, Height = 30, Padding = new Thickness(10, 4, 10, 7), OffContent = "Off", OnContent = "On" };
+            toggle.SetBinding(System.Windows.Controls.Primitives.ToggleButton.IsCheckedProperty, binding);
+            return toggle;
+        }
+
+        private static ComboBox CreateComboBox(FieldSpec spec, Binding binding)
+        {
+            bool editable = spec.Kind == FieldKind.EditableCombo;
+            var combo = new ComboBox { Width = spec.Width, Height = 30, Padding = new Thickness(10, 4, 10, 7), FontSize = 13.3, IsEditable = editable };
+            foreach (var (label, value) in spec.Options ?? [])
+                combo.Items.Add(new ComboBoxItem { Content = label, Tag = value });
+            if (editable)
+                combo.SetBinding(ComboBox.TextProperty, binding);
+            else
+            {
+                combo.SelectedValuePath = "Tag";
+                combo.SetBinding(System.Windows.Controls.Primitives.Selector.SelectedValueProperty, binding);
+            }
+            return combo;
+        }
+
+        private StackPanel CreateLMStudioModelEditor(double width, Binding binding)
+        {
+            var combo = new ComboBox
+            {
+                Width = width,
+                Height = 30,
+                Padding = new Thickness(10, 4, 10, 7),
+                FontSize = 13.3,
+                IsEditable = true,
+                DisplayMemberPath = "Id",
+                SelectedValuePath = "Id"
+            };
+            combo.SetBinding(ComboBox.TextProperty, binding);
+            combo.SelectionChanged += (_, e) =>
+            {
+                if (e.AddedItems.Count > 0 && e.AddedItems[0] is ModelsApiService.ModelInfo mi &&
+                    Translator.Setting["LMStudio"] is LMStudioConfig config)
                 {
                     config.ModelName = mi.Id;
-                    if (sender is ComboBox cb)
-                        cb.Text = mi.Id;
+                    combo.Text = mi.Id;
                 }
-            }
+            };
+
+            var loadButton = new Button { Margin = new Thickness(10, 0, 0, 0), Padding = new Thickness(8, 4, 8, 4), Content = "Load Models" };
+            loadButton.Click += async (_, _) => await LoadLMStudioModelsAsync(loadButton, combo);
+
+            var row = new StackPanel { Orientation = Orientation.Horizontal };
+            row.Children.Add(combo);
+            row.Children.Add(loadButton);
+            return row;
         }
 
-        private void UpdateIndexDisplay(string apiName, int index)
+        private static async Task LoadLMStudioModelsAsync(Button button, ComboBox combo)
         {
-            if (FindName($"{apiName}Index") is TextBlock indexTextBlock)
+            string baseUrl = (Translator.Setting["LMStudio"] as LMStudioConfig)?.ApiUrl ?? "";
+            if (string.IsNullOrWhiteSpace(baseUrl))
             {
-                int total = Translator.Setting.Configs[apiName].Count;
-                indexTextBlock.Text = $"{index + 1}/{total}";
+                System.Windows.MessageBox.Show("Please set the API URL first.", "Load Models", System.Windows.MessageBoxButton.OK, System.Windows.MessageBoxImage.Warning);
+                return;
+            }
+
+            button.IsEnabled = false;
+            try
+            {
+                var models = await ModelsApiService.FetchModelsAsync("LMStudio", baseUrl);
+                combo.ItemsSource = models;
+                System.Windows.MessageBox.Show(
+                    models.Count > 0 ? $"Loaded {models.Count} model(s)." : "No models found or unable to connect. Check that the server is running.",
+                    "Load Models",
+                    System.Windows.MessageBoxButton.OK,
+                    models.Count > 0 ? System.Windows.MessageBoxImage.Information : System.Windows.MessageBoxImage.Warning);
+            }
+            finally
+            {
+                button.IsEnabled = true;
             }
         }
 
-        private void SwitchConfig(string apiName, int index)
+        private static Button CreateActionButton(string? content, SymbolRegular? icon, Thickness margin, Thickness? padding, Action onClick)
         {
-            if (index < 0 || index >= Translator.Setting.Configs[apiName].Count)
+            var button = new Button { Margin = margin, Content = content };
+            if (icon.HasValue)
+                button.Icon = new SymbolIcon(icon.Value);
+            if (padding.HasValue)
+                button.Padding = padding.Value;
+            button.Click += (_, _) => onClick();
+            return button;
+        }
+
+        private void AddConfig(string api)
+        {
+            var configs = Translator.Setting.Configs[api];
+            int nextIndex = Translator.Setting.ConfigIndices[api] + 1;
+            var type = Type.GetType($"LiveCaptionsTranslator.models.{api}Config");
+            var config = (type != null ? Activator.CreateInstance(type) as TranslateAPIConfig : null) ?? new TranslateAPIConfig();
+            config.Owner = Translator.Setting;
+            configs.Insert(nextIndex, config);
+            SwitchConfig(api, nextIndex);
+            Translator.Setting.OnPropertyChanged("Configs");
+        }
+
+        private void DeleteConfig(string api)
+        {
+            var configs = Translator.Setting.Configs[api];
+            int index = Translator.Setting.ConfigIndices[api];
+            if (configs.Count <= 1)
+            {
+                deleteFlyouts[api].Show();
+                return;
+            }
+            configs.RemoveAt(index);
+            SwitchConfig(api, Math.Clamp(index, 0, configs.Count - 1));
+            Translator.Setting.OnPropertyChanged("Configs");
+        }
+
+        private void UpdateIndexDisplay(string api)
+        {
+            indexLabels[api].Text = $"{Translator.Setting.ConfigIndices[api] + 1}/{Translator.Setting.Configs[api].Count}";
+        }
+
+        private void SwitchConfig(string api, int index)
+        {
+            if (index < 0 || index >= Translator.Setting.Configs[api].Count)
                 return;
 
-            bool changed = Translator.Setting.ConfigIndices[apiName] != index;
+            bool changed = Translator.Setting.ConfigIndices[api] != index;
             if (changed)
-                Translator.Setting.ConfigIndices[apiName] = index;
+                Translator.Setting.ConfigIndices[api] = index;
 
-            UpdateIndexDisplay(apiName, index);
+            UpdateIndexDisplay(api);
             if (changed)
                 Translator.Setting.OnPropertyChanged(null);
         }
 
-        private void SelectButton(System.Windows.Controls.Button button)
+        private void SelectButton(Button button)
         {
             if (currentSelected != null)
-                currentSelected.Background = new SolidColorBrush(Colors.Transparent);
+                currentSelected.Background = Brushes.Transparent;
             button.Background = (Brush)FindResource("ControlFillColorSecondaryBrush");
             currentSelected = button;
         }
