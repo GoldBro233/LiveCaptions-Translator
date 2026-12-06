@@ -1,11 +1,9 @@
-﻿using System.Diagnostics;
-using System.Windows;
+﻿using System.Windows;
 using System.Windows.Controls;
 using Microsoft.Win32;
 using Wpf.Ui.Appearance;
 using Wpf.Ui.Controls;
 
-using LiveCaptionsTranslator.models;
 using LiveCaptionsTranslator.utils;
 using TextBlock = System.Windows.Controls.TextBlock;
 
@@ -15,75 +13,60 @@ namespace LiveCaptionsTranslator
     {
         public const int MIN_HEIGHT = 300;
 
-        private int currentPage = 1;
-        private int searchPage = 1;
-        private int maxPage = 1;
-        private int maxRowPerPage = 30;
-
-        public string SearchText { get; set; } = string.Empty;
+        private int currentPage = 1, searchPage = 1, maxPage = 1, maxRowPerPage = 30;
+        public string SearchText { get; set; } = "";
 
         public HistoryPage()
         {
             InitializeComponent();
             ApplicationThemeManager.ApplySystemTheme();
 
-            Loaded += async (s, e) =>
+            Loaded += async (_, _) =>
             {
                 await LoadHistory();
                 (App.Current.MainWindow as MainWindow)?.AutoHeightAdjust(minHeight: MIN_HEIGHT, maxHeight: MIN_HEIGHT);
                 Translator.TranslationLogged += OnTranslationLogged;
             };
-            Unloaded += (s, e) =>
+            Unloaded += (_, _) =>
             {
                 HistoryDataGrid.ItemsSource = null;
                 Translator.TranslationLogged -= OnTranslationLogged;
             };
-
-            HistoryMaxRow.SelectionChanged += maxRow_SelectionChanged;
+            HistoryMaxRow.SelectionChanged += MaxRow_SelectionChanged;
         }
 
-        private async void OnTranslationLogged()
-        {
-            await LoadHistory();
-        }
+        private async void OnTranslationLogged() => await LoadHistory();
 
         private async void PageDown_click(object sender, RoutedEventArgs e)
         {
-            if (currentPage - 1 >= 1)
-                currentPage--;
+            if (currentPage > 1) currentPage--;
             await LoadHistory();
         }
 
         private async void PageUp_click(object sender, RoutedEventArgs e)
         {
-            if (currentPage < maxPage)
-                currentPage++;
+            if (currentPage < maxPage) currentPage++;
             await LoadHistory();
         }
 
         private async void Delete_click(object sender, RoutedEventArgs e)
         {
-            var dialogHostContainer = (Application.Current.MainWindow as MainWindow)?.DialogHostContainer;
+            var host = (Application.Current.MainWindow as MainWindow)?.DialogHostContainer;
+            if (host == null) return;
 
             var dialog = new ContentDialog
             {
-                Title = new TextBlock
-                {
-                    Text = "Do you want to delete all history?",
-                    FontSize = 18,
-                    FontWeight = FontWeights.Regular
-                },
+                Title = new TextBlock { Text = "Do you want to delete all history?", FontSize = 18, FontWeight = FontWeights.Regular },
                 Content = "This operation cannot be undone!",
                 PrimaryButtonText = "Yes",
                 CloseButtonText = "No",
                 DefaultButton = ContentDialogButton.Close,
-                DialogHost = dialogHostContainer,
-                Padding = new Thickness(8, 4, 8, 8),
+                DialogHost = host,
+                Padding = new Thickness(8, 4, 8, 8)
             };
-
-            dialogHostContainer.Visibility = Visibility.Visible;
+            host.Visibility = Visibility.Visible;
             var result = await dialog.ShowAsync();
-            dialogHostContainer.Visibility = Visibility.Collapsed;
+            host.Visibility = Visibility.Collapsed;
 
             if (result == ContentDialogResult.Primary)
             {
@@ -93,13 +76,11 @@ namespace LiveCaptionsTranslator
             }
         }
 
-        private async void maxRow_SelectionChanged(object sender, SelectionChangedEventArgs e)
+        private async void MaxRow_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            string tag = (e.AddedItems[0] as ComboBoxItem).Tag as string;
+            if ((e.AddedItems[0] as ComboBoxItem)?.Tag is not string tag) return;
             maxRowPerPage = Convert.ToInt32(tag);
-
             await LoadHistory();
-
             if (currentPage > maxPage)
             {
                 currentPage = maxPage;
@@ -107,52 +88,41 @@ namespace LiveCaptionsTranslator
             }
         }
 
-        private async void Refresh_click(object sender, RoutedEventArgs e)
-        {
-            await LoadHistory();
-        }
+        private async void Refresh_click(object sender, RoutedEventArgs e) => await LoadHistory();
 
         private async void Export_click(object sender, RoutedEventArgs e)
         {
-            SaveFileDialog saveFileDialog = new SaveFileDialog
+            var dialog = new SaveFileDialog
             {
                 Filter = "CSV (*.csv)|*.csv|All file (*.*)|*.*",
                 DefaultExt = ".csv",
-                FileName = $"exported_{DateTime.Now.ToString("yyyy-MM-dd_HH-mm-ss")}.csv",
+                FileName = $"exported_{DateTime.Now:yyyy-MM-dd_HH-mm-ss}.csv",
                 InitialDirectory = Environment.GetFolderPath(Environment.SpecialFolder.MyDocuments)
             };
-
-            if (saveFileDialog.ShowDialog() == true)
+            if (dialog.ShowDialog() != true) return;
+            try
             {
-                try
-                {
-                    await SQLiteHistoryLogger.ExportToCSV(saveFileDialog.FileName);
-                    SnackbarHost.Show("Saved Success.", $"File saved to: {saveFileDialog.FileName}", SnackbarType.Success);
-                }
-                catch (Exception ex)
-                {
-                    SnackbarHost.Show("Save Failed.", $"File saved faild:{ex.Message}", SnackbarType.Error);
-                }
+                await SQLiteHistoryLogger.ExportToCSV(dialog.FileName);
+                SnackbarHost.Show("Saved Success.", $"File saved to: {dialog.FileName}", SnackbarType.Success);
+            }
+            catch (Exception ex)
+            {
+                SnackbarHost.Show("Save Failed.", $"File saved faild:{ex.Message}", SnackbarType.Error);
             }
         }
 
         private async void HistorySearchBox_QuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
         {
-            string searchText = (sender as AutoSuggestBox)?.Text ?? "";
-
-            // Clear search by Ctrl+A and Delete and Enter
-            if (string.IsNullOrEmpty(searchText))
+            string query = sender.Text ?? "";
+            if (string.IsNullOrEmpty(query))
             {
-                SearchText = string.Empty;
+                SearchText = "";
                 currentPage = searchPage;
             }
-            else // Submit search
+            else
             {
-                if (string.IsNullOrEmpty(SearchText))
-                {
-                    searchPage = currentPage;
-                }
-                SearchText = (sender as AutoSuggestBox)?.Text;
+                if (string.IsNullOrEmpty(SearchText)) searchPage = currentPage;
+                SearchText = query;
                 currentPage = 1;
             }
             await LoadHistory();
@@ -160,29 +130,22 @@ namespace LiveCaptionsTranslator
 
         private async void HistorySearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
         {
-            // Press X to clear search box
-            if (args.Reason == AutoSuggestionBoxTextChangeReason.ProgrammaticChange)
+            if (args.Reason == AutoSuggestionBoxTextChangeReason.ProgrammaticChange && !string.IsNullOrEmpty(SearchText))
             {
-                if (!string.IsNullOrEmpty(SearchText))
-                {
-                    SearchText = string.Empty;
-                    currentPage = searchPage;
-                    await LoadHistory();
-                }
+                SearchText = "";
+                currentPage = searchPage;
+                await LoadHistory();
             }
         }
 
         public async Task LoadHistory()
         {
-            var data = await SQLiteHistoryLogger.LoadHistoryAsync(currentPage, maxRowPerPage, SearchText);
-            List<TranslationHistoryEntry> history = data.Item1;
-
-            maxPage = (data.Item2 > 0) ? data.Item2 : 1;
-
+            var (history, pages) = await SQLiteHistoryLogger.LoadHistoryAsync(currentPage, maxRowPerPage, SearchText);
+            maxPage = Math.Max(1, pages);
             await Dispatcher.InvokeAsync(() =>
             {
                 HistoryDataGrid.ItemsSource = history;
-                PageNumber.Text = currentPage.ToString() + "/" + maxPage.ToString();
+                PageNumber.Text = $"{currentPage}/{maxPage}";
             });
         }
     }

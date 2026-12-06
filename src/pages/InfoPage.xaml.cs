@@ -14,13 +14,8 @@ namespace LiveCaptionsTranslator
         {
             InitializeComponent();
             ApplicationThemeManager.ApplySystemTheme();
-            var version = Assembly.GetExecutingAssembly().GetName().Version?.ToString();
-            Version.Text = version;
-
-            Loaded += (s, e) =>
-            {
-                (App.Current.MainWindow as MainWindow)?.AutoHeightAdjust(minHeight: MIN_HEIGHT, maxHeight: MIN_HEIGHT);
-            };
+            Version.Text = Assembly.GetExecutingAssembly().GetName().Version?.ToString();
+            Loaded += (_, _) => (App.Current.MainWindow as MainWindow)?.AutoHeightAdjust(minHeight: MIN_HEIGHT, maxHeight: MIN_HEIGHT);
         }
 
         private void Hyperlink_RequestNavigate(object sender, RequestNavigateEventArgs e)

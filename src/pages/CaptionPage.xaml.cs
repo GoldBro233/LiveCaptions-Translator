@@ -9,24 +9,22 @@ namespace LiveCaptionsTranslator
     public partial class CaptionPage : Page
     {
         public const int CARD_HEIGHT = 110;
-
-        private static CaptionPage instance;
-        public static CaptionPage Instance => instance;
+        public static CaptionPage? Instance { get; private set; }
 
         public CaptionPage()
         {
             InitializeComponent();
             DataContext = Translator.Caption;
-            instance = this;
+            Instance = this;
 
-            Loaded += (s, e) =>
+            Loaded += (_, _) =>
             {
                 AutoHeight();
-                (App.Current.MainWindow as MainWindow).CaptionLogButton.Visibility = Visibility.Visible;
+                if (App.Current.MainWindow is MainWindow mw) mw.CaptionLogButton.Visibility = Visibility.Visible;
             };
-            Unloaded += (s, e) =>
+            Unloaded += (_, _) =>
             {
-                (App.Current.MainWindow as MainWindow).CaptionLogButton.Visibility = Visibility.Collapsed;
+                if (App.Current.MainWindow is MainWindow mw) mw.CaptionLogButton.Visibility = Visibility.Collapsed;
             };
 
             CollapseTranslatedCaption(Translator.Setting.MainWindow.CaptionLogEnabled);
@@ -35,19 +33,17 @@ namespace LiveCaptionsTranslator
 
         private async void TextBlock_MouseLeftButtonDown(object sender, RoutedEventArgs e)
         {
-            if (sender is TextBlock textBlock)
+            if (sender is not TextBlock tb) return;
+            try
             {
-                try
-                {
-                    Clipboard.SetText(textBlock.Text);
-                    SnackbarHost.Show("Copied.", textBlock.Text, SnackbarType.Info, 100);
-                }
-                catch
-                {
-                    SnackbarHost.Show("Copy Failed.", string.Empty, SnackbarType.Error, 100);
-                }
-                await Task.Delay(500);
+                Clipboard.SetText(tb.Text);
+                SnackbarHost.Show("Copied.", tb.Text, SnackbarType.Info, 100);
             }
+            catch
+            {
+                SnackbarHost.Show("Copy Failed.", "", SnackbarType.Error, 100);
+            }
+            await Task.Delay(500);
         }
 
         private void ApplyFontSizes()
@@ -56,58 +52,32 @@ namespace LiveCaptionsTranslator
             TranslatedCaption.FontSize = Translator.Setting.MainWindow.TranslatedFontSize;
         }
 
-        private void OriginalCard_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
+        private void Card_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
         {
-            if (Keyboard.Modifiers != ModifierKeys.Control)
-                return;
-            Translator.Setting.MainWindow.OriginalFontSize =
-                AdjustFontSize(Translator.Setting.MainWindow.OriginalFontSize, e.Delta);
+            if (Keyboard.Modifiers != ModifierKeys.Control) return;
+            int delta = e.Delta > 0 ? StyleConsts.DELTA_FONT_SIZE : -StyleConsts.DELTA_FONT_SIZE;
+            var s = Translator.Setting.MainWindow;
+            if ((sender as FrameworkElement)?.Tag as string == "Original")
+                s.OriginalFontSize = Math.Clamp(s.OriginalFontSize + delta, StyleConsts.MIN_FONT_SIZE, StyleConsts.MAX_FONT_SIZE);
+            else
+                s.TranslatedFontSize = Math.Clamp(s.TranslatedFontSize + delta, StyleConsts.MIN_FONT_SIZE, StyleConsts.MAX_FONT_SIZE);
             ApplyFontSizes();
             e.Handled = true;
-        }
-
-        private void TranslatedCard_PreviewMouseWheel(object sender, MouseWheelEventArgs e)
-        {
-            if (Keyboard.Modifiers != ModifierKeys.Control)
-                return;
-            Translator.Setting.MainWindow.TranslatedFontSize =
-                AdjustFontSize(Translator.Setting.MainWindow.TranslatedFontSize, e.Delta);
-            ApplyFontSizes();
-            e.Handled = true;
-        }
-
-        private static int AdjustFontSize(int current, int wheelDelta)
-        {
-            int next = current + (wheelDelta > 0 ? StyleConsts.DELTA_FONT_SIZE : -StyleConsts.DELTA_FONT_SIZE);
-            return Math.Clamp(next, StyleConsts.MIN_FONT_SIZE, StyleConsts.MAX_FONT_SIZE);
         }
 
         public void CollapseTranslatedCaption(bool isCollapsed)
         {
-            var converter = new GridLengthConverter();
-
-            if (isCollapsed)
-            {
-                TranslatedCaption_Row.Height = (GridLength)converter.ConvertFromString("Auto");
-                LogCards.Visibility = Visibility.Visible;
-            }
-            else
-            {
-                TranslatedCaption_Row.Height = (GridLength)converter.ConvertFromString("*");
-                LogCards.Visibility = Visibility.Collapsed;
-            }
+            TranslatedCaption_Row.Height = isCollapsed ? GridLength.Auto : new GridLength(1, GridUnitType.Star);
+            LogCards.Visibility = isCollapsed ? Visibility.Visible : Visibility.Collapsed;
         }
 
         public void AutoHeight()
         {
-            if (Translator.Setting.MainWindow.CaptionLogEnabled)
-                (App.Current.MainWindow as MainWindow).AutoHeightAdjust(
-                    minHeight: CARD_HEIGHT * (Translator.Setting.DisplaySentences + 1),
-                    maxHeight: CARD_HEIGHT * (Translator.Setting.DisplaySentences + 1));
-            else
-                (App.Current.MainWindow as MainWindow).AutoHeightAdjust(
-                    minHeight: (int)App.Current.MainWindow.MinHeight,
-                    maxHeight: (int)App.Current.MainWindow.MinHeight);
+            if (App.Current.MainWindow is not MainWindow mw) return;
+            int h = Translator.Setting.MainWindow.CaptionLogEnabled
+                ? CARD_HEIGHT * (Translator.Setting.DisplaySentences + 1)
+                : (int)mw.MinHeight;
+            mw.AutoHeightAdjust(minHeight: h, maxHeight: h);
         }
     }
 }

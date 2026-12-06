@@ -3,16 +3,16 @@ using System.Windows;
 using System.Windows.Controls;
 using System.Windows.Input;
 using Wpf.Ui.Appearance;
+using Wpf.Ui.Controls;
 
 using LiveCaptionsTranslator.models;
 using LiveCaptionsTranslator.utils;
-using Wpf.Ui.Controls;
 
 namespace LiveCaptionsTranslator
 {
     public partial class SettingPage : Page
     {
-        private static SettingWindow? SettingWindow;
+        private static SettingWindow? settingWindow;
 
         public SettingPage()
         {
@@ -20,15 +20,15 @@ namespace LiveCaptionsTranslator
             ApplicationThemeManager.ApplySystemTheme();
             DataContext = Translator.Setting;
 
-            Loaded += (s, e) =>
+            Loaded += (_, _) =>
             {
                 (App.Current.MainWindow as MainWindow)?.AutoHeightAdjust(maxHeight: (int)App.Current.MainWindow.MinHeight);
-                CheckForFirstUse();
+                if (Translator.FirstUseFlag)
+                    ButtonText.Text = "Hide";
             };
 
-            TranslateAPIBox.ItemsSource = Translator.Setting?.Configs.Keys;
+            TranslateAPIBox.ItemsSource = Translator.Setting.Configs.Keys;
             TranslateAPIBox.SelectedIndex = 0;
-
             LoadAPISetting();
         }
 
@@ -36,12 +36,7 @@ namespace LiveCaptionsTranslator
         {
             if (Translator.Window == null)
                 return;
-
-            var button = sender as Wpf.Ui.Controls.Button;
-            var text = ButtonText.Text;
-
-            bool isHide = Translator.Window.Current.BoundingRectangle == Rect.Empty;
-            if (isHide)
+            if (Translator.Window.Current.BoundingRectangle == Rect.Empty)
             {
                 LiveCaptionsHandler.RestoreLiveCaptions(Translator.Window);
                 ButtonText.Text = "Hide";
@@ -53,32 +48,27 @@ namespace LiveCaptionsTranslator
             }
         }
 
-        private void TranslateAPIBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
-        {
-            LoadAPISetting();
-        }
+        private void TranslateAPIBox_SelectionChanged(object sender, SelectionChangedEventArgs e) => LoadAPISetting();
 
         private void TargetLangBox_SelectionChanged(object sender, SelectionChangedEventArgs e)
         {
-            if (TargetLangBox.SelectedItem != null)
-                Translator.Setting.TargetLanguage = TargetLangBox.SelectedItem.ToString();
+            if (TargetLangBox.SelectedItem?.ToString() is { } lang)
+                Translator.Setting.TargetLanguage = lang;
         }
 
-        private void TargetLangBox_LostFocus(object sender, RoutedEventArgs e)
-        {
+        private void TargetLangBox_LostFocus(object sender, RoutedEventArgs e) =>
             Translator.Setting.TargetLanguage = TargetLangBox.Text;
-        }
 
         private void APISettingButton_click(object sender, RoutedEventArgs e)
         {
-            if (SettingWindow != null && SettingWindow.IsLoaded)
-                SettingWindow.Activate();
-            else
+            if (settingWindow is { IsLoaded: true })
             {
-                SettingWindow = new SettingWindow();
-                SettingWindow.Closed += (sender, args) => SettingWindow = null;
-                SettingWindow.Show();
+                settingWindow.Activate();
+                return;
             }
+            settingWindow = new SettingWindow();
+            settingWindow.Closed += (_, _) => settingWindow = null;
+            settingWindow.Show();
         }
 
         private void Contexts_ValueChanged(object sender, NumberBoxValueChangedEventArgs args)
@@ -95,95 +85,24 @@ namespace LiveCaptionsTranslator
             Translator.Caption.OnPropertyChanged("OverlayPreviousTranslation");
         }
 
-        private void LiveCaptionsInfo_MouseEnter(object sender, MouseEventArgs e)
-        {
-            LiveCaptionsInfoFlyout.Show();
-        }
+        private void Info_MouseEnter(object sender, MouseEventArgs e) => FindFlyout(sender)?.Show();
+        private void Info_MouseLeave(object sender, MouseEventArgs e) => FindFlyout(sender)?.Hide();
 
-        private void LiveCaptionsInfo_MouseLeave(object sender, MouseEventArgs e)
-        {
-            LiveCaptionsInfoFlyout.Hide();
-        }
-
-        private void FrequencyInfo_MouseEnter(object sender, MouseEventArgs e)
-        {
-            FrequencyInfoFlyout.Show();
-        }
-
-        private void FrequencyInfo_MouseLeave(object sender, MouseEventArgs e)
-        {
-            FrequencyInfoFlyout.Hide();
-        }
-
-        private void TranslateAPIInfo_MouseEnter(object sender, MouseEventArgs e)
-        {
-            TranslateAPIInfoFlyout.Show();
-        }
-
-        private void TranslateAPIInfo_MouseLeave(object sender, MouseEventArgs e)
-        {
-            TranslateAPIInfoFlyout.Hide();
-        }
-
-        private void TargetLangInfo_MouseEnter(object sender, MouseEventArgs e)
-        {
-            TargetLangInfoFlyout.Show();
-        }
-
-        private void TargetLangInfo_MouseLeave(object sender, MouseEventArgs e)
-        {
-            TargetLangInfoFlyout.Hide();
-        }
-
-        private void CaptionLogMaxInfo_MouseEnter(object sender, MouseEventArgs e)
-        {
-            CaptionLogMaxInfoFlyout.Show();
-        }
-
-        private void CaptionLogMaxInfo_MouseLeave(object sender, MouseEventArgs e)
-        {
-            CaptionLogMaxInfoFlyout.Hide();
-        }
-
-        private void ContextAwareInfo_MouseEnter(object sender, MouseEventArgs e)
-        {
-            ContextAwareInfoFlyout.Show();
-        }
-
-        private void ContextAwareInfo_MouseLeave(object sender, MouseEventArgs e)
-        {
-            ContextAwareInfoFlyout.Hide();
-        }
-
-        private void CheckForFirstUse()
-        {
-            if (Translator.FirstUseFlag)
-                ButtonText.Text = "Hide";
-        }
+        private Flyout? FindFlyout(object sender) =>
+            (sender as FrameworkElement)?.Tag is string name ? FindName(name) as Flyout : null;
 
         public void LoadAPISetting()
         {
-            var configType = Translator.Setting[Translator.Setting.ApiName].GetType();
-            var languagesProp = configType.GetProperty(
-                "SupportedLanguages", BindingFlags.Public | BindingFlags.Static);
-
-            // Traverse base classes to find `SupportedLanguages`
-            while (configType != null && languagesProp == null)
-            {
+            Type? configType = Translator.Setting[Translator.Setting.ApiName].GetType();
+            PropertyInfo? prop = null;
+            while (configType != null && (prop = configType.GetProperty("SupportedLanguages", BindingFlags.Public | BindingFlags.Static)) == null)
                 configType = configType.BaseType;
-                languagesProp = configType.GetProperty(
-                    "SupportedLanguages", BindingFlags.Public | BindingFlags.Static);
-            }
-            if (languagesProp == null)
-                languagesProp = typeof(TranslateAPIConfig).GetProperty(
-                    "SupportedLanguages", BindingFlags.Public | BindingFlags.Static);
 
-            var supportedLanguages = (Dictionary<string, string>)languagesProp.GetValue(null);
-            TargetLangBox.ItemsSource = supportedLanguages.Keys;
+            var supported = prop?.GetValue(null) as Dictionary<string, string> ?? TranslateAPIConfig.SupportedLanguages;
+            TargetLangBox.ItemsSource = supported.Keys;
 
             string targetLang = Translator.Setting.TargetLanguage;
-            if (!supportedLanguages.ContainsKey(targetLang))
-                supportedLanguages[targetLang] = targetLang;    // add custom language to supported languages
+            supported.TryAdd(targetLang, targetLang);
             TargetLangBox.SelectedItem = targetLang;
         }
     }
