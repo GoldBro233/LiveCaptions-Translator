@@ -7,40 +7,35 @@ namespace LiveCaptionsTranslator.apis
 {
     public sealed class ConfigDictConverter : JsonConverter<Dictionary<string, List<TranslateAPIConfig>>>
     {
+        private static Type ResolveType(string key)
+        {
+            var type = Type.GetType($"LiveCaptionsTranslator.models.{key}Config");
+            return type != null && typeof(TranslateAPIConfig).IsAssignableFrom(type) ? type : typeof(TranslateAPIConfig);
+        }
+
         public override Dictionary<string, List<TranslateAPIConfig>> Read(
-            ref Utf8JsonReader reader,
-            Type typeToConvert,
-            JsonSerializerOptions options)
+            ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
         {
             if (reader.TokenType != JsonTokenType.StartObject)
                 throw new JsonException("Expected a StartObject token.");
 
             var configs = new Dictionary<string, List<TranslateAPIConfig>>();
-            reader.Read();
-            while (reader.TokenType == JsonTokenType.PropertyName)
+            while (reader.Read() && reader.TokenType == JsonTokenType.PropertyName)
             {
-                string key = reader.GetString() ?? string.Empty;
+                string key = reader.GetString() ?? "";
                 reader.Read();
-                var configType = Type.GetType($"LiveCaptionsTranslator.models.{key}Config");
                 if (reader.TokenType != JsonTokenType.StartArray)
                     throw new JsonException("Expected a StartArray token.");
 
+                var configType = ResolveType(key);
                 var list = new List<TranslateAPIConfig>();
-                reader.Read();
-                while (reader.TokenType != JsonTokenType.EndArray)
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
                 {
-                    var config = configType != null &&
-                        typeof(TranslateAPIConfig).IsAssignableFrom(configType)
-                        ? (TranslateAPIConfig?)JsonSerializer.Deserialize(ref reader, configType, options)
-                        : JsonSerializer.Deserialize<TranslateAPIConfig>(ref reader, options);
-                    if (config == null)
-                        throw new JsonException($"Unable to deserialize config '{key}'.");
+                    var config = (TranslateAPIConfig?)JsonSerializer.Deserialize(ref reader, configType, options)
+                        ?? throw new JsonException($"Unable to deserialize config '{key}'.");
                     list.Add(config);
-                    reader.Read();
                 }
-
                 configs[key] = list;
-                reader.Read();
             }
 
             if (reader.TokenType != JsonTokenType.EndObject)
@@ -49,23 +44,16 @@ namespace LiveCaptionsTranslator.apis
         }
 
         public override void Write(
-            Utf8JsonWriter writer,
-            Dictionary<string, List<TranslateAPIConfig>> value,
-            JsonSerializerOptions options)
+            Utf8JsonWriter writer, Dictionary<string, List<TranslateAPIConfig>> value, JsonSerializerOptions options)
         {
             writer.WriteStartObject();
-            foreach (var pair in value)
+            foreach (var (key, list) in value)
             {
-                writer.WritePropertyName(pair.Key);
-                var configType = Type.GetType($"LiveCaptionsTranslator.models.{pair.Key}Config");
+                writer.WritePropertyName(key);
+                var configType = ResolveType(key);
                 writer.WriteStartArray();
-                foreach (var config in pair.Value)
-                {
-                    if (configType != null && typeof(TranslateAPIConfig).IsAssignableFrom(configType))
-                        JsonSerializer.Serialize(writer, config, configType, options);
-                    else
-                        JsonSerializer.Serialize(writer, config, typeof(TranslateAPIConfig), options);
-                }
+                foreach (var config in list)
+                    JsonSerializer.Serialize(writer, config, configType, options);
                 writer.WriteEndArray();
             }
             writer.WriteEndObject();
