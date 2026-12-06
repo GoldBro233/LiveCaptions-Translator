@@ -13,17 +13,39 @@ namespace LiveCaptionsTranslator.utils
     {
         public static readonly string CONNECTION_STRING = "Data Source=translation_history.db;";
 
+        private static string activeConnectionString = CONNECTION_STRING;
         private static SqliteConnection? sharedConnection;
         private static readonly object connectionLock = new();
-        private static readonly SemaphoreSlim writeLock = new(1, 1);
+        private static readonly SemaphoreSlim dbLock = new(1, 1);
 
         static SQLiteHistoryLogger()
         {
             InitializeDatabase();
         }
 
+        internal static void ConfigureConnectionForTesting(string connectionString)
+        {
+            dbLock.Wait();
+            try
+            {
+                lock (connectionLock)
+                {
+                    sharedConnection?.Dispose();
+                    sharedConnection = null;
+                    SqliteConnection.ClearAllPools();
+                    activeConnectionString = connectionString;
+                }
+                InitializeDatabase();
+            }
+            finally
+            {
+                dbLock.Release();
+            }
+        }
+
         private static void InitializeDatabase()
         {
+            var connection = GetConnection();
             using var command = new SqliteCommand(@"
                 CREATE TABLE IF NOT EXISTS TranslationHistory (
                     Id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -32,20 +54,20 @@ namespace LiveCaptionsTranslator.utils
                     TranslatedText TEXT,
                     TargetLanguage TEXT,
                     ApiUsed TEXT
-                );", GetConnection());
+                );", connection);
             command.ExecuteNonQuery();
 
-            EnsureColumn("SessionId", "TEXT");
-            EnsureColumn("SentenceId", "INTEGER");
-            EnsureColumn("Revision", "INTEGER");
+            EnsureColumn(connection, "SessionId", "TEXT");
+            EnsureColumn(connection, "SentenceId", "INTEGER");
+            EnsureColumn(connection, "Revision", "INTEGER");
         }
 
-        private static void EnsureColumn(string name, string type)
+        private static void EnsureColumn(SqliteConnection connection, string name, string type)
         {
             try
             {
                 using var command = new SqliteCommand(
-                    $"ALTER TABLE TranslationHistory ADD COLUMN {name} {type};", GetConnection());
+                    $"ALTER TABLE TranslationHistory ADD COLUMN {name} {type};", connection);
                 command.ExecuteNonQuery();
             }
             catch (SqliteException ex) when (ex.Message.Contains("duplicate column name", StringComparison.OrdinalIgnoreCase))
@@ -59,13 +81,13 @@ namespace LiveCaptionsTranslator.utils
             {
                 if (sharedConnection == null)
                 {
-                    sharedConnection = new SqliteConnection(CONNECTION_STRING);
+                    sharedConnection = new SqliteConnection(activeConnectionString);
                     sharedConnection.Open();
                 }
                 else if (sharedConnection.State != System.Data.ConnectionState.Open)
                 {
                     sharedConnection.Dispose();
-                    sharedConnection = new SqliteConnection(CONNECTION_STRING);
+                    sharedConnection = new SqliteConnection(activeConnectionString);
                     sharedConnection.Open();
                 }
                 return sharedConnection;
@@ -77,7 +99,7 @@ namespace LiveCaptionsTranslator.utils
             string translatedText,
             CancellationToken token = default)
         {
-            await writeLock.WaitAsync(token);
+            await dbLock.WaitAsync(token);
             try
             {
                 var connection = GetConnection();
@@ -138,7 +160,7 @@ namespace LiveCaptionsTranslator.utils
             }
             finally
             {
-                writeLock.Release();
+                dbLock.Release();
             }
         }
 
@@ -149,7 +171,7 @@ namespace LiveCaptionsTranslator.utils
             string apiUsed,
             CancellationToken token = default)
         {
-            await writeLock.WaitAsync(token);
+            await dbLock.WaitAsync(token);
             try
             {
                 using var command = new SqliteCommand(@"
@@ -165,7 +187,7 @@ namespace LiveCaptionsTranslator.utils
             }
             finally
             {
-                writeLock.Release();
+                dbLock.Release();
             }
         }
 
@@ -175,38 +197,47 @@ namespace LiveCaptionsTranslator.utils
             string searchText,
             CancellationToken token = default)
         {
-            var history = new List<TranslationHistoryEntry>();
-            int totalCount;
-            using (var count = new SqliteCommand(@"
-                SELECT COUNT(*) FROM TranslationHistory
-                WHERE SourceText LIKE @Search OR TranslatedText LIKE @Search", GetConnection()))
+            await dbLock.WaitAsync(token);
+            try
             {
-                count.Parameters.AddWithValue("@Search", $"%{searchText}%");
-                totalCount = Convert.ToInt32(await count.ExecuteScalarAsync(token), CultureInfo.InvariantCulture);
+                var connection = GetConnection();
+                var history = new List<TranslationHistoryEntry>();
+                int totalCount;
+                using (var count = new SqliteCommand(@"
+                    SELECT COUNT(*) FROM TranslationHistory
+                    WHERE SourceText LIKE @Search OR TranslatedText LIKE @Search", connection))
+                {
+                    count.Parameters.AddWithValue("@Search", $"%{searchText}%");
+                    totalCount = Convert.ToInt32(await count.ExecuteScalarAsync(token), CultureInfo.InvariantCulture);
+                }
+
+                int maxPage = Math.Max(1, (int)Math.Ceiling(totalCount / (double)maxRow));
+                int offset = Math.Max(0, (page - 1) * maxRow);
+                using var command = new SqliteCommand(@"
+                    SELECT Id, Timestamp, SourceText, TranslatedText, TargetLanguage, ApiUsed,
+                           SessionId, SentenceId, Revision
+                    FROM TranslationHistory
+                    WHERE SourceText LIKE @Search OR TranslatedText LIKE @Search
+                    ORDER BY Id DESC
+                    LIMIT @MaxRow OFFSET @Offset", connection);
+                command.Parameters.AddWithValue("@Search", $"%{searchText}%");
+                command.Parameters.AddWithValue("@MaxRow", maxRow);
+                command.Parameters.AddWithValue("@Offset", offset);
+
+                using var reader = await command.ExecuteReaderAsync(token);
+                while (await reader.ReadAsync(token))
+                    history.Add(ReadEntry(reader));
+                return (history, maxPage);
             }
-
-            int maxPage = Math.Max(1, (int)Math.Ceiling(totalCount / (double)maxRow));
-            int offset = Math.Max(0, (page - 1) * maxRow);
-            using var command = new SqliteCommand(@"
-                SELECT Id, Timestamp, SourceText, TranslatedText, TargetLanguage, ApiUsed,
-                       SessionId, SentenceId, Revision
-                FROM TranslationHistory
-                WHERE SourceText LIKE @Search OR TranslatedText LIKE @Search
-                ORDER BY Id DESC
-                LIMIT @MaxRow OFFSET @Offset", GetConnection());
-            command.Parameters.AddWithValue("@Search", $"%{searchText}%");
-            command.Parameters.AddWithValue("@MaxRow", maxRow);
-            command.Parameters.AddWithValue("@Offset", offset);
-
-            using var reader = await command.ExecuteReaderAsync(token);
-            while (await reader.ReadAsync(token))
-                history.Add(ReadEntry(reader));
-            return (history, maxPage);
+            finally
+            {
+                dbLock.Release();
+            }
         }
 
         public static async Task ClearHistory(CancellationToken token = default)
         {
-            await writeLock.WaitAsync(token);
+            await dbLock.WaitAsync(token);
             try
             {
                 using var command = new SqliteCommand(
@@ -216,38 +247,60 @@ namespace LiveCaptionsTranslator.utils
             }
             finally
             {
-                writeLock.Release();
+                dbLock.Release();
             }
         }
 
         public static async Task<string> LoadLastSourceText(CancellationToken token = default)
         {
-            using var command = new SqliteCommand(
-                "SELECT SourceText FROM TranslationHistory ORDER BY Id DESC LIMIT 1", GetConnection());
-            return (await command.ExecuteScalarAsync(token))?.ToString() ?? string.Empty;
+            await dbLock.WaitAsync(token);
+            try
+            {
+                using var command = new SqliteCommand(
+                    "SELECT SourceText FROM TranslationHistory ORDER BY Id DESC LIMIT 1", GetConnection());
+                return (await command.ExecuteScalarAsync(token))?.ToString() ?? string.Empty;
+            }
+            finally
+            {
+                dbLock.Release();
+            }
         }
 
         public static async Task<TranslationHistoryEntry?> LoadLastTranslation(CancellationToken token = default)
         {
-            using var command = new SqliteCommand(@"
-                SELECT Id, Timestamp, SourceText, TranslatedText, TargetLanguage, ApiUsed,
-                       SessionId, SentenceId, Revision
-                FROM TranslationHistory ORDER BY Id DESC LIMIT 1", GetConnection());
-            using var reader = await command.ExecuteReaderAsync(token);
-            return await reader.ReadAsync(token) ? ReadEntry(reader) : null;
+            await dbLock.WaitAsync(token);
+            try
+            {
+                using var command = new SqliteCommand(@"
+                    SELECT Id, Timestamp, SourceText, TranslatedText, TargetLanguage, ApiUsed,
+                           SessionId, SentenceId, Revision
+                    FROM TranslationHistory ORDER BY Id DESC LIMIT 1", GetConnection());
+                using var reader = await command.ExecuteReaderAsync(token);
+                return await reader.ReadAsync(token) ? ReadEntry(reader) : null;
+            }
+            finally
+            {
+                dbLock.Release();
+            }
         }
 
         public static async Task ExportToCSV(string filePath, CancellationToken token = default)
         {
             var history = new List<TranslationHistoryEntry>();
-            using (var command = new SqliteCommand(@"
-                SELECT Id, Timestamp, SourceText, TranslatedText, TargetLanguage, ApiUsed,
-                       SessionId, SentenceId, Revision
-                FROM TranslationHistory ORDER BY Id DESC", GetConnection()))
-            using (var reader = await command.ExecuteReaderAsync(token))
+            await dbLock.WaitAsync(token);
+            try
             {
+                using var command = new SqliteCommand(@"
+                    SELECT Id, Timestamp, SourceText, TranslatedText, TargetLanguage, ApiUsed,
+                           SessionId, SentenceId, Revision
+                    FROM TranslationHistory ORDER BY Id DESC", GetConnection());
+                using var reader = await command.ExecuteReaderAsync(token);
                 while (await reader.ReadAsync(token))
                     history.Add(ReadEntry(reader));
+            }
+            finally
+            {
+                dbLock.Release();
             }
 
             using var writer = new StreamWriter(filePath, false, new UTF8Encoding(true));
