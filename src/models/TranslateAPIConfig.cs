@@ -30,14 +30,15 @@ namespace LiveCaptionsTranslator.models
             { "ar-SA", "ar-SA" },
         };
 
+        [JsonIgnore]
+        internal Setting? Owner { get; set; }
+
         public event PropertyChangedEventHandler? PropertyChanged;
 
         public void OnPropertyChanged([CallerMemberName] string propName = "")
         {
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propName));
-            Translator.Setting?.Save();
-            if (Translator.Setting != null)
-                Translator.ConfigurationChanged();
+            Owner?.NotifyConfigChanged(this);
         }
     }
 
@@ -162,6 +163,10 @@ namespace LiveCaptionsTranslator.models
                 apiUrl = value;
                 OnPropertyChanged("ApiUrl");
             }
+        }
+        internal void SetApiUrlSilently(string value)
+        {
+            apiUrl = value;
         }
         public string Protocol
         {

@@ -44,7 +44,7 @@ namespace LiveCaptionsTranslator
                          !TranslateAPI.NO_CONFIG_APIS.Contains(apiName)))
             {
                 sectionReferences[apiName] = FindName($"{apiName}Section") as StackPanel;
-                SwitchConfig(apiName, Translator.Setting.ConfigIndices[apiName]);
+                UpdateIndexDisplay(apiName, Translator.Setting.ConfigIndices[apiName]);
             }
         }
 
@@ -58,6 +58,8 @@ namespace LiveCaptionsTranslator
 
                 var type = Type.GetType($"LiveCaptionsTranslator.models.{apiName}Config");
                 var config = Activator.CreateInstance(type) as TranslateAPIConfig;
+                if (config != null)
+                    config.Owner = Translator.Setting;
                 configs.Insert(configIndex + 1, config);
                 SwitchConfig(apiName, configIndex + 1);
 
@@ -193,20 +195,27 @@ namespace LiveCaptionsTranslator
             }
         }
 
-        private void SwitchConfig(string apiName, int index)
+        private void UpdateIndexDisplay(string apiName, int index)
         {
-            if (index < 0 || index >= Translator.Setting.Configs[apiName].Count)
-                return;
-
-            if (Translator.Setting.ConfigIndices[apiName] != index)
-                Translator.Setting.ConfigIndices[apiName] = index;
-
             if (FindName($"{apiName}Index") is TextBlock indexTextBlock)
             {
                 int total = Translator.Setting.Configs[apiName].Count;
                 indexTextBlock.Text = $"{index + 1}/{total}";
             }
-            Translator.Setting.OnPropertyChanged(null);
+        }
+
+        private void SwitchConfig(string apiName, int index)
+        {
+            if (index < 0 || index >= Translator.Setting.Configs[apiName].Count)
+                return;
+
+            bool changed = Translator.Setting.ConfigIndices[apiName] != index;
+            if (changed)
+                Translator.Setting.ConfigIndices[apiName] = index;
+
+            UpdateIndexDisplay(apiName, index);
+            if (changed)
+                Translator.Setting.OnPropertyChanged(null);
         }
 
         private void SelectButton(System.Windows.Controls.Button button)

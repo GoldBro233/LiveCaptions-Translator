@@ -34,6 +34,8 @@ namespace LiveCaptionsTranslator.models
         private Dictionary<string, int> configIndices;
         [JsonIgnore]
         public long ConfigurationVersion { get; private set; }
+        [JsonIgnore]
+        internal Action<bool>? ActiveChangeHandler { get; set; }
 
         public int MaxIdleInterval => maxIdleInterval;
         public int MaxSyncInterval
@@ -220,16 +222,33 @@ namespace LiveCaptionsTranslator.models
                 { "MTranServer", 0 },
                 { "LibreTranslate", 0 }
             };
+            AttachConfigOwners();
         }
+
+        private void AttachConfigOwners()
+        {
+            foreach (var list in configs.Values)
+            {
+                foreach (var item in list)
+                    item.Owner = this;
+            }
+        }
+
         public TranslationSettingsSnapshot CreateTranslationSnapshot()
         {
             var config = this[ApiName];
             var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
             {
                 ["AppKey"] = config is YoudaoConfig youdaoConfigValue ? youdaoConfigValue.AppKey : string.Empty,
-                ["AppSecret"] = config is YoudaoConfig youdaoSecretConfig ? youdaoSecretConfig.AppSecret : string.Empty,
                 ["AppId"] = config is BaiduConfig baiduConfigValue ? baiduConfigValue.AppId : string.Empty,
                 ["SourceLanguage"] = config is MTranServerConfig mtranConfigValue ? mtranConfigValue.SourceLanguage : string.Empty
+            };
+
+            string apiSecret = config switch
+            {
+                YoudaoConfig youdaoSecretConfig => youdaoSecretConfig.AppSecret,
+                BaiduConfig baiduSecretConfig => baiduSecretConfig.AppSecret,
+                _ => string.Empty
             };
 
             var llmConfig = config as BaseLLMConfig;
@@ -277,7 +296,8 @@ namespace LiveCaptionsTranslator.models
                 protocol,
                 stream,
                 ConfigurationVersion,
-                parameters);
+                parameters,
+                apiSecret);
         }
 
         public static Setting Load()
@@ -337,9 +357,10 @@ namespace LiveCaptionsTranslator.models
             if (setting.Configs.TryGetValue("OpenAI", out var openAIConfigs))
             {
                 foreach (var openAIConfig in openAIConfigs.OfType<OpenAIConfig>())
-                    openAIConfig.ApiUrl = TranslateAPI.NormalizeOpenAIBaseUrl(openAIConfig.ApiUrl);
+                    openAIConfig.SetApiUrlSilently(TranslateAPI.NormalizeOpenAIBaseUrl(openAIConfig.ApiUrl));
             }
 
+            setting.AttachConfigOwners();
             return setting;
         }
 
@@ -361,13 +382,30 @@ namespace LiveCaptionsTranslator.models
             }
         }
 
-        public void OnPropertyChanged([CallerMemberName] string? propName = null)
+        internal void NotifyConfigChanged(TranslateAPIConfig? changedConfig = null)
         {
             ConfigurationVersion++;
+            bool affectsActive = changedConfig == null || ReferenceEquals(this[ApiName], changedConfig);
+            ActiveChangeHandler?.Invoke(affectsActive);
+        }
+
+        public void OnPropertyChanged([CallerMemberName] string? propName = null)
+        {
+            bool affectsTranslation = propName is not (
+                nameof(WindowBounds) or
+                nameof(MainWindow) or
+                nameof(OverlayWindow) or
+                nameof(IgnoredUpdateVersion) or
+                nameof(DisplaySentences) or
+                nameof(MaxSyncInterval));
+
+            if (affectsTranslation)
+                ConfigurationVersion++;
+            if (propName == nameof(Configs))
+                AttachConfigOwners();
+
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propName));
-            Translator.Setting?.Save();
-            if (ReferenceEquals(Translator.Setting, this))
-                Translator.ConfigurationChanged();
+            ActiveChangeHandler?.Invoke(affectsTranslation);
         }
 
         public static bool IsConfigExist()

@@ -1,4 +1,3 @@
-using System.Collections.ObjectModel;
 using System.Text;
 
 namespace LiveCaptionsTranslator.models
@@ -38,7 +37,8 @@ namespace LiveCaptionsTranslator.models
         OpenAIProtocol Protocol,
         bool Stream,
         long ConfigurationVersion,
-        IReadOnlyDictionary<string, string> Parameters)
+        IReadOnlyDictionary<string, string> Parameters,
+        string ApiSecret = "")
     {
         public string Parameter(string name) =>
             Parameters.TryGetValue(name, out var value) ? value : string.Empty;
