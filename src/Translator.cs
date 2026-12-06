@@ -1,9 +1,8 @@
-﻿using System.Diagnostics;
-using System.IO;
-using System.Text;
+﻿using System.IO;
+using System.Threading.Channels;
+using System.Windows;
 using System.Windows.Automation;
 
-using LiveCaptionsTranslator.apis;
 using LiveCaptionsTranslator.models;
 using LiveCaptionsTranslator.utils;
 
@@ -11,29 +10,63 @@ namespace LiveCaptionsTranslator
 {
     public static class Translator
     {
-        private static AutomationElement? window = null;
-        private static Caption? caption = null;
-        private static Setting? setting = null;
-
-        private static readonly Queue<string> pendingTextQueue = new();
+        private static readonly object uiDisplayLock = new();
+        private static readonly CaptionSentenceTracker sentenceTracker = new();
+        private static readonly TranslationScheduler scheduler = new();
         private static readonly TranslationTaskQueue translationTaskQueue = new();
+        private static readonly SemaphoreSlim historyLock = new(1, 1);
+        private static readonly CancellationTokenSource lifetime = new();
+        private static readonly Channel<TranslationTaskUpdate> updateChannel =
+            Channel.CreateUnbounded<TranslationTaskUpdate>(new UnboundedChannelOptions
+            {
+                SingleReader = true,
+                SingleWriter = false
+            });
+
+        private static AutomationElement? window;
+        private static Caption? caption;
+        private static Setting? setting;
+        private static bool logOnlyFlag;
+        private static bool initialized;
+
+        private static long uiDisplayGeneration;
+        private static PendingDisplayUpdate? pendingUiDisplay;
+        private static DateTimeOffset lastUiFlushUtc = DateTimeOffset.MinValue;
+        private static bool uiFlushScheduled;
+        private static long? lastRenderedSentenceId;
+        private static int lastRenderedRevision;
+        private static string lastRenderedText = string.Empty;
+        private static long lastRenderedLatencyMs;
+
+        private static readonly TimeSpan UiFlushInterval = TimeSpan.FromMilliseconds(45);
 
         public static AutomationElement? Window
         {
             get => window;
             set => window = value;
         }
-        public static Caption? Caption => caption;
-        public static Setting? Setting => setting;
 
-        public static bool LogOnlyFlag { get; set; } = false;
-        public static bool FirstUseFlag { get; set; } = false;
+        public static Caption Caption => caption!;
+        public static Setting Setting => setting!;
 
+        public static bool LogOnlyFlag
+        {
+            get => logOnlyFlag;
+            set
+            {
+                if (logOnlyFlag == value)
+                    return;
+                logOnlyFlag = value;
+                BeginNewSession(clearContexts: true, resetTracker: true);
+            }
+        }
+
+        public static bool FirstUseFlag { get; set; }
         public static event Action? TranslationLogged;
 
         static Translator()
         {
-            window = LiveCaptionsHandler.LaunchLiveCaptions();
+            Window = LiveCaptionsHandler.LaunchLiveCaptions();
             LiveCaptionsHandler.FixLiveCaptions(Window);
             LiveCaptionsHandler.HideLiveCaptions(Window);
 
@@ -42,319 +75,601 @@ namespace LiveCaptionsTranslator
 
             caption = Caption.GetInstance();
             setting = Setting.Load();
+            setting.ActiveChangeHandler = affectsTranslation =>
+            {
+                setting.Save();
+                if (affectsTranslation)
+                    ConfigurationChanged();
+            };
+            translationTaskQueue.Updated += OnTranslationUpdated;
+            _ = Task.Run(ProcessUpdatesLoopAsync);
+            initialized = true;
         }
 
         public static void SyncLoop()
         {
-            int idleCount = 0;
-            int syncCount = 0;
-
-            while (true)
+            while (!lifetime.IsCancellationRequested)
             {
                 if (Window == null)
                 {
-                    Thread.Sleep(2000);
+                    Window = LiveCaptionsHandler.LaunchLiveCaptions();
+                    LiveCaptionsHandler.FixLiveCaptions(Window);
+                    LiveCaptionsHandler.HideLiveCaptions(Window);
+                    BeginNewSession(clearContexts: true, resetTracker: true);
+                    Wait(2000);
                     continue;
                 }
 
-                string fullText = string.Empty;
+                string fullText;
                 try
                 {
-                    // Check LiveCaptions.exe still alive
-                    var info = Window.Current;
-                    var name = info.Name;
-                    // Get the text recognized by LiveCaptions (10-20ms)
+                    _ = Window.Current.Name;
                     fullText = LiveCaptionsHandler.GetCaptions(Window);
                 }
                 catch (ElementNotAvailableException)
                 {
                     Window = null;
+                    BeginNewSession(clearContexts: true, resetTracker: true);
                     continue;
                 }
-                if (string.IsNullOrEmpty(fullText))
+
+                if (string.IsNullOrWhiteSpace(fullText))
+                {
+                    Wait(25);
                     continue;
-
-                // Preprocess
-                fullText = RegexPatterns.Acronym().Replace(fullText, "$1$2");
-                fullText = RegexPatterns.AcronymWithWords().Replace(fullText, "$1 $2");
-                fullText = RegexPatterns.PunctuationSpace().Replace(fullText, "$1 ");
-                fullText = RegexPatterns.CJPunctuationSpace().Replace(fullText, "$1");
-                // Note: For certain languages (such as Japanese), LiveCaptions excessively uses `\n`.
-                // Replace redundant `\n` within sentences with comma or period.
-                fullText = TextUtil.ReplaceNewlines(fullText, TextUtil.MEDIUM_THRESHOLD);
-
-                // Prevent adding the last sentence from previous running to log cards
-                // before the first sentence is completed.
-                if (fullText.IndexOfAny(TextUtil.PUNC_EOS) == -1 && Caption.Contexts.Count > 0)
-                    ClearContexts();
-
-                // Get the last sentence.
-                int lastEOSIndex;
-                if (Array.IndexOf(TextUtil.PUNC_EOS, fullText[^1]) != -1)
-                    lastEOSIndex = fullText[0..^1].LastIndexOfAny(TextUtil.PUNC_EOS);
-                else
-                    lastEOSIndex = fullText.LastIndexOfAny(TextUtil.PUNC_EOS);
-                string latestCaption = fullText.Substring(lastEOSIndex + 1);
-
-                // If the last sentence is too short, extend it by adding the previous sentence.
-                // Note: LiveCaptions may generate multiple characters including EOS at once.
-                if (lastEOSIndex > 0 && Encoding.UTF8.GetByteCount(latestCaption) < TextUtil.SHORT_THRESHOLD)
-                {
-                    lastEOSIndex = fullText[0..lastEOSIndex].LastIndexOfAny(TextUtil.PUNC_EOS);
-                    latestCaption = fullText.Substring(lastEOSIndex + 1);
                 }
 
-                // `OverlayOriginalCaption`: The sentence to be displayed on Overlay Window.
-                Caption.OverlayOriginalCaption = latestCaption;
-                for (int historyCount = Math.Min(Setting.DisplaySentences, Caption.Contexts.Count);
-                     historyCount > 0 && lastEOSIndex > 0;
-                     historyCount--)
+                fullText = NormalizeCaption(fullText);
+                var snapshot = sentenceTracker.Update(fullText);
+                if (snapshot.SourceReset)
                 {
-                    lastEOSIndex = fullText[0..lastEOSIndex].LastIndexOfAny(TextUtil.PUNC_EOS);
-                    Caption.OverlayOriginalCaption = fullText.Substring(lastEOSIndex + 1);
+                    BeginNewSession(clearContexts: true, resetTracker: true);
+                    snapshot = sentenceTracker.Update(fullText);
                 }
 
-                // `DisplayOriginalCaption`: The sentence to be displayed on Main Window.
-                if (string.CompareOrdinal(Caption.DisplayOriginalCaption, latestCaption) != 0)
+                if (snapshot.Sentences.Count == 0)
                 {
-                    Caption.DisplayOriginalCaption = latestCaption;
-                    // If the last sentence is too long, truncate it when displayed.
-                    Caption.DisplayOriginalCaption =
-                        TextUtil.ShortenDisplaySentence(Caption.DisplayOriginalCaption, TextUtil.VERYLONG_THRESHOLD);
+                    Wait(25);
+                    continue;
                 }
 
-                // Prepare for `OriginalCaption`. If Expanded, only retain the complete sentence.
-                int lastEOS = latestCaption.LastIndexOfAny(TextUtil.PUNC_EOS);
-                if (lastEOS != -1)
-                    latestCaption = latestCaption.Substring(0, lastEOS + 1);
-                // `OriginalCaption`: The sentence to be really translated.
-                if (string.CompareOrdinal(Caption.OriginalCaption, latestCaption) != 0)
-                {
-                    Caption.OriginalCaption = latestCaption;
+                var now = DateTimeOffset.UtcNow;
+                var latest = snapshot.Sentences[^1];
+                bool sentenceChanged = scheduler.SetCurrentSentence(latest.Id);
+                if (sentenceChanged)
+                    InvalidatePendingUiDisplay(resetRenderedState: true);
+                UpdateOriginalDisplay(snapshot, latest, sentenceChanged);
 
-                    idleCount = 0;
-                    if (Array.IndexOf(TextUtil.PUNC_EOS, Caption.OriginalCaption[^1]) != -1)
-                    {
-                        syncCount = 0;
-                        pendingTextQueue.Enqueue(Caption.OriginalCaption);
-                    }
-                    else if (Encoding.UTF8.GetByteCount(Caption.OriginalCaption) >= TextUtil.SHORT_THRESHOLD)
-                        syncCount++;
-                }
-                else
-                    idleCount++;
-
-                // `TranslateFlag` determines whether this sentence should be translated.
-                // When `OriginalCaption` remains unchanged, `idleCount` +1; when `OriginalCaption` changes, `MaxSyncInterval` +1.
-                if (syncCount > Setting.MaxSyncInterval ||
-                    idleCount == Setting.MaxIdleInterval)
+                foreach (var sentence in snapshot.Sentences)
                 {
-                    syncCount = 0;
-                    pendingTextQueue.Enqueue(Caption.OriginalCaption);
+                    if (!sentence.Changed)
+                        continue;
+                    scheduler.ScheduleSentence(sentence, now);
                 }
 
-                Thread.Sleep(25);
+                scheduler.PromotePausedSentence(now);
+                TrySubmitNext();
+                Wait(25);
             }
         }
 
-        public static async Task TranslateLoop()
+        public static void ConfigurationChanged()
         {
-            while (true)
-            {
-                // Check LiveCaptions.exe still alive
-                if (Window == null)
-                {
-                    Caption.DisplayTranslatedCaption = "[WARNING] LiveCaptions was unexpectedly closed, restarting...";
-                    Window = LiveCaptionsHandler.LaunchLiveCaptions();
-                    Caption.DisplayTranslatedCaption = "";
-                }
-
-                // Translate
-                if (pendingTextQueue.Count > 0)
-                {
-                    var originalSnapshot = pendingTextQueue.Dequeue();
-
-                    if (LogOnlyFlag)
-                    {
-                        bool isOverwrite = await IsOverwrite(originalSnapshot);
-                        await LogOnly(originalSnapshot, isOverwrite);
-                    }
-                    else
-                    {
-                        translationTaskQueue.Enqueue(token => Task.Run(
-                            () => Translate(originalSnapshot, token), token), originalSnapshot);
-                    }
-                }
-
-                Thread.Sleep(40);
-            }
+            if (!initialized)
+                return;
+            BeginNewSession(clearContexts: true, resetTracker: true);
         }
 
-        public static async Task DisplayLoop()
-        {
-            while (true)
-            {
-                var (translatedText, isChoke) = translationTaskQueue.Output;
+        public static void ClearContexts() => Caption.ClearContexts();
 
+        public static void Shutdown()
+        {
+            lifetime.Cancel();
+            updateChannel.Writer.TryComplete();
+            translationTaskQueue.CancelAll();
+            BeginNewSession(clearContexts: false, resetTracker: true);
+        }
+
+        private static TimeSpan GetTranslationThrottle()
+        {
+            int interval = Setting.MaxSyncInterval;
+            int milliseconds = Math.Clamp(interval * 100, 100, 1000);
+            return TimeSpan.FromMilliseconds(milliseconds);
+        }
+
+        private static void TrySubmitNext()
+        {
+            var work = scheduler.DequeueNextWork(
+                DateTimeOffset.UtcNow,
+                GetTranslationThrottle(),
+                Setting.ContextAware,
+                (activeSessionId, sentenceId) => Setting.ContextAware
+                    ? Caption.GetAwareContextSnapshot(Setting.NumContexts, activeSessionId, sentenceId)
+                    : Array.Empty<TranslationContext>(),
+                () => Setting.CreateTranslationSnapshot());
+
+            foreach (var cancellation in work.Cancellations)
+                translationTaskQueue.CancelSentence(cancellation.SessionId, cancellation.SentenceId);
+
+            foreach (var reused in work.ReusedCompletions)
+            {
                 if (LogOnlyFlag)
                 {
-                    Caption.TranslatedCaption = string.Empty;
-                    Caption.DisplayTranslatedCaption = "[Paused]";
-                    Caption.OverlayNoticePrefix = "[Paused]";
-                    Caption.OverlayCurrentTranslation = string.Empty;
-                }
-                else if (!string.IsNullOrEmpty(RegexPatterns.NoticePrefix().Replace(
-                             translatedText, string.Empty).Trim()) &&
-                         string.CompareOrdinal(Caption.TranslatedCaption, translatedText) != 0)
-                {
-                    // Main page
-                    Caption.TranslatedCaption = translatedText;
-                    Caption.DisplayTranslatedCaption =
-                        TextUtil.ShortenDisplaySentence(Caption.TranslatedCaption, TextUtil.VERYLONG_THRESHOLD);
-
-                    // Overlay window
-                    if (Caption.TranslatedCaption.Contains("[ERROR]") || Caption.TranslatedCaption.Contains("[WARNING]"))
-                        Caption.OverlayCurrentTranslation = Caption.TranslatedCaption;
-                    else
-                    {
-                        var match = RegexPatterns.NoticePrefixAndTranslation().Match(Caption.TranslatedCaption);
-                        Caption.OverlayNoticePrefix = match.Groups[1].Value.Trim();
-                        Caption.OverlayCurrentTranslation = match.Groups[2].Value.Trim();
-                    }
-                }
-
-                // If the original sentence is a complete sentence, choke for better visual experience.
-                if (isChoke)
-                    Thread.Sleep(720);
-                Thread.Sleep(40);
-            }
-        }
-
-        public static async Task<(string, bool)> Translate(string text, CancellationToken token = default)
-        {
-            string translatedText;
-            bool isChoke = Array.IndexOf(TextUtil.PUNC_EOS, text[^1]) != -1;
-
-            try
-            {
-                var sw = Setting.MainWindow.LatencyShow ? Stopwatch.StartNew() : null;
-
-                if (Setting.ContextAware && !TranslateAPI.IsLLMBased)
-                {
-                    translatedText = await TranslateAPI.TranslateFunction($"{Caption.AwareContextsCaption} 🔤 {text} 🔤", token);
-                    translatedText = RegexPatterns.TargetSentence().Match(translatedText).Groups[1].Value;
+                    _ = CommitLogOnlyAsync(reused.Request);
                 }
                 else
                 {
-                    translatedText = await TranslateAPI.TranslateFunction(text, token);
-                    translatedText = translatedText.Replace("🔤", "");
+                    updateChannel.Writer.TryWrite(new TranslationTaskUpdate(
+                        reused.Request,
+                        TranslationUpdateKind.Completed,
+                        reused.TranslatedText,
+                        null,
+                        reused.ElapsedMilliseconds));
                 }
+            }
 
-                if (sw != null)
+            foreach (var request in work.RequestsToStart)
+            {
+                if (LogOnlyFlag)
+                    _ = CommitLogOnlyAsync(request);
+                else
+                    translationTaskQueue.Enqueue(request);
+            }
+        }
+
+        private static void OnTranslationUpdated(TranslationTaskUpdate update)
+        {
+            updateChannel.Writer.TryWrite(update);
+        }
+
+        private static async Task ProcessUpdatesLoopAsync()
+        {
+            try
+            {
+                await foreach (var update in updateChannel.Reader.ReadAllAsync(lifetime.Token))
                 {
-                    sw.Stop();
-                    translatedText = $"[{sw.ElapsedMilliseconds,4} ms] " + translatedText;
+                    try
+                    {
+                        await HandleTranslationUpdateAsync(update);
+                    }
+                    catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
+                    {
+                        break;
+                    }
+                    catch (Exception ex)
+                    {
+                        await RunOnUiAsync(() => SnackbarHost.Show(
+                            "[ERROR] Translation update failed.", ex.Message, SnackbarType.Error,
+                            timeout: 2, closeButton: true));
+                    }
                 }
             }
-            catch (OperationCanceledException ex)
+            catch (OperationCanceledException) when (lifetime.IsCancellationRequested)
             {
-                throw;
-            }
-            catch (Exception ex)
-            {
-                return ($"[ERROR] Translation Failed: {ex.Message}", isChoke);
-            }
-
-            return (translatedText, isChoke);
-        }
-
-        public static async Task Log(string originalText, string translatedText,
-            bool isOverwrite = false, CancellationToken token = default)
-        {
-            string targetLanguage, apiName;
-            if (Setting != null)
-            {
-                targetLanguage = Setting.TargetLanguage;
-                apiName = Setting.ApiName;
-            }
-            else
-            {
-                targetLanguage = "N/A";
-                apiName = "N/A";
-            }
-
-            try
-            {
-                if (isOverwrite)
-                    await SQLiteHistoryLogger.DeleteLastTranslation(token);
-                await SQLiteHistoryLogger.LogTranslation(originalText, translatedText, targetLanguage, apiName);
-                TranslationLogged?.Invoke();
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                SnackbarHost.Show("[ERROR] Logging history failed.", ex.Message, SnackbarType.Error,
-                    timeout: 2, closeButton: true);
             }
         }
 
-        public static async Task LogOnly(string originalText,
-            bool isOverwrite = false, CancellationToken token = default)
+        private static async Task HandleTranslationUpdateAsync(TranslationTaskUpdate update)
         {
-            try
-            {
-                if (isOverwrite)
-                    await SQLiteHistoryLogger.DeleteLastTranslation(token);
-                await SQLiteHistoryLogger.LogTranslation(originalText, "N/A", "N/A", "LogOnly");
-                TranslationLogged?.Invoke();
-            }
-            catch (OperationCanceledException)
-            {
-            }
-            catch (Exception ex)
-            {
-                SnackbarHost.Show("[ERROR] Logging history failed.", ex.Message, SnackbarType.Error,
-                    timeout: 2, closeButton: true);
-            }
-        }
-
-        public static async Task AddContexts(CancellationToken token = default)
-        {
-            var lastLog = await SQLiteHistoryLogger.LoadLastTranslation(token);
-            if (lastLog == null)
+            if (!scheduler.IsActiveSession(update.Request))
                 return;
 
-            if (Caption?.Contexts.Count >= Caption.MAX_CONTEXTS)
-                Caption.Contexts.Dequeue();
-            Caption?.Contexts.Enqueue(lastLog);
+            if (update.Kind == TranslationUpdateKind.Text)
+            {
+                if (scheduler.CanDisplayUpdate(update.Request, markAsDisplayed: false))
+                {
+                    ScheduleDisplayUpdate(new PendingDisplayUpdate(
+                        update.Request,
+                        update.Text,
+                        IsProvisional: true,
+                        IsStreamingDelta: true,
+                        IsError: false,
+                        ElapsedMilliseconds: update.ElapsedMilliseconds));
+                }
+                return;
+            }
 
-            Caption?.OnPropertyChanged("DisplayLogCards");
-            Caption?.OnPropertyChanged("OverlayPreviousTranslation");
+            if (update.Kind == TranslationUpdateKind.Completed)
+            {
+                scheduler.RecordCompletedTranslation(update.Request, update.Text, update.ElapsedMilliseconds);
+
+                if (scheduler.CanDisplayUpdate(update.Request, markAsDisplayed: false))
+                {
+                    bool isStillProvisional = !update.Request.IsFinal || !scheduler.IsLatestRevision(update.Request);
+                    await FlushDisplayUpdateImmediatelyAsync(new PendingDisplayUpdate(
+                        update.Request,
+                        update.Text,
+                        IsProvisional: isStillProvisional,
+                        IsStreamingDelta: false,
+                        IsError: false,
+                        ElapsedMilliseconds: update.ElapsedMilliseconds));
+                }
+
+                bool wasContextRevision = false;
+                if (scheduler.CanCommitFinal(update.Request) && !LogOnlyFlag && !string.IsNullOrWhiteSpace(update.Text))
+                    wasContextRevision = await CommitTranslationAsync(update.Request, update.Text);
+
+                scheduler.FinishRequest(update.Request);
+                if (wasContextRevision && Setting.ContextAware)
+                {
+                    var cancellations = scheduler.InvalidateDependentSentences(
+                        update.Request.SessionId,
+                        update.Request.SentenceId,
+                        Setting.NumContexts,
+                        DateTimeOffset.UtcNow);
+                    foreach (var cancellation in cancellations)
+                        translationTaskQueue.CancelSentence(cancellation.SessionId, cancellation.SentenceId);
+                }
+
+                TrySubmitNext();
+                return;
+            }
+
+            if (update.Kind is TranslationUpdateKind.Failed or TranslationUpdateKind.Incomplete)
+            {
+                // Avoid flashing transient draft errors when a newer revision is already queued to replace it.
+                if (scheduler.IsLatestRevision(update.Request) &&
+                    scheduler.CanDisplayUpdate(update.Request, markAsDisplayed: false))
+                {
+                    string prefix = update.Kind == TranslationUpdateKind.Failed ? "[ERROR]" : "[WARNING]";
+                    string message = StripPrefix(update.Error ?? "Translation did not complete.", prefix);
+                    await FlushDisplayUpdateImmediatelyAsync(new PendingDisplayUpdate(
+                        update.Request,
+                        $"{prefix} {message}",
+                        IsProvisional: false,
+                        IsStreamingDelta: false,
+                        IsError: true,
+                        ElapsedMilliseconds: update.ElapsedMilliseconds));
+                }
+
+                scheduler.FinishRequest(update.Request);
+                TrySubmitNext();
+            }
         }
 
-        public static void ClearContexts()
+        private static async Task<bool> CommitTranslationAsync(TranslationRequest request, string translatedText)
         {
-            Caption?.Contexts.Clear();
+            bool entered = false;
+            try
+            {
+                await historyLock.WaitAsync(lifetime.Token);
+                entered = true;
+                if (!scheduler.CanCommitFinal(request))
+                    return false;
 
-            Caption?.OnPropertyChanged("DisplayLogCards");
-            Caption?.OnPropertyChanged("OverlayPreviousTranslation");
-        }
+                var entry = await SQLiteHistoryLogger.UpsertTranslation(request, translatedText, lifetime.Token);
+                bool wasPreviouslyCommitted = scheduler.MarkCommitted(request);
 
-        // If this text is too similar to the last one, overwrite it when logging.
-        public static async Task<bool> IsOverwrite(string originalText, CancellationToken token = default)
-        {
-            string lastOriginalText = await SQLiteHistoryLogger.LoadLastSourceText(token);
-            if (lastOriginalText == null)
+                await RunOnUiAsync(() =>
+                {
+                    if (scheduler.CanCommitFinal(request))
+                    {
+                        Caption.UpsertContext(entry);
+                        TranslationLogged?.Invoke();
+                    }
+                });
+                return wasPreviouslyCommitted;
+            }
+            catch (OperationCanceledException)
+            {
                 return false;
-
-            int minLen = Math.Min(originalText.Length, lastOriginalText.Length);
-            originalText = originalText.Substring(0, minLen);
-            lastOriginalText = lastOriginalText.Substring(0, minLen);
-
-            double similarity = TextUtil.Similarity(originalText, lastOriginalText);
-            return similarity > TextUtil.SIM_THRESHOLD;
+            }
+            catch (Exception ex)
+            {
+                await RunOnUiAsync(() => SnackbarHost.Show(
+                    "[ERROR] Logging history failed.", ex.Message, SnackbarType.Error,
+                    timeout: 2, closeButton: true));
+                return false;
+            }
+            finally
+            {
+                if (entered)
+                    historyLock.Release();
+            }
         }
+
+        private static async Task CommitLogOnlyAsync(TranslationRequest request)
+        {
+            bool entered = false;
+            try
+            {
+                await historyLock.WaitAsync(lifetime.Token);
+                entered = true;
+                if (scheduler.CanCommitFinal(request))
+                {
+                    var entry = await SQLiteHistoryLogger.UpsertTranslation(request, "N/A", lifetime.Token);
+                    await RunOnUiAsync(() =>
+                    {
+                        if (scheduler.CanCommitFinal(request))
+                        {
+                            Caption.UpsertContext(entry);
+                            TranslationLogged?.Invoke();
+                        }
+                    });
+                }
+            }
+            catch (OperationCanceledException)
+            {
+            }
+            finally
+            {
+                if (entered)
+                    historyLock.Release();
+                scheduler.FinishRequest(request);
+                TrySubmitNext();
+            }
+        }
+
+        private static void UpdateOriginalDisplay(CaptionSnapshot snapshot, CaptionSentence latest, bool sentenceChanged)
+        {
+            Guid activeSessionId = scheduler.SessionId;
+            string overlay = string.Join(" ", snapshot.Sentences
+                .TakeLast(Math.Max(1, Setting.DisplaySentences + 1))
+                .Select(sentence => sentence.Text));
+            UpdateCaption(() =>
+            {
+                Caption.SetCurrentDisplaySentence(activeSessionId, latest.Id);
+                Caption.OverlayOriginalCaption = overlay;
+                Caption.DisplayOriginalCaption = TextUtil.ShortenDisplaySentence(
+                    latest.Text, TextUtil.VERYLONG_THRESHOLD);
+                Caption.OriginalCaption = latest.Text;
+                if (sentenceChanged)
+                {
+                    Caption.IsTranslationProvisional = false;
+                    Caption.TranslatedCaption = string.Empty;
+                    Caption.DisplayTranslatedCaption = string.Empty;
+                    Caption.OverlayCurrentTranslation = string.Empty;
+                    Caption.OverlayNoticePrefix = string.Empty;
+                }
+                if (LogOnlyFlag)
+                {
+                    Caption.IsTranslationProvisional = false;
+                    Caption.DisplayTranslatedCaption = "[Paused]";
+                    Caption.OverlayNoticePrefix = "[Paused]";
+                }
+            });
+        }
+
+        private static void ScheduleDisplayUpdate(PendingDisplayUpdate display)
+        {
+            long generation;
+            TimeSpan delay = TimeSpan.Zero;
+            bool shouldStartTimer = false;
+            bool flushNow = false;
+
+            lock (uiDisplayLock)
+            {
+                generation = uiDisplayGeneration;
+                pendingUiDisplay = display;
+                var elapsed = DateTimeOffset.UtcNow - lastUiFlushUtc;
+                if (!uiFlushScheduled && elapsed >= UiFlushInterval)
+                {
+                    flushNow = true;
+                }
+                else if (!uiFlushScheduled)
+                {
+                    uiFlushScheduled = true;
+                    shouldStartTimer = true;
+                    delay = UiFlushInterval - elapsed;
+                    if (delay < TimeSpan.FromMilliseconds(1))
+                        delay = TimeSpan.FromMilliseconds(1);
+                }
+            }
+
+            if (flushNow)
+            {
+                _ = FlushPendingDisplayAsync(generation);
+            }
+            else if (shouldStartTimer)
+            {
+                _ = FlushPendingDisplayAfterDelayAsync(generation, delay);
+            }
+        }
+
+        private static async Task FlushPendingDisplayAfterDelayAsync(long generation, TimeSpan delay)
+        {
+            try
+            {
+                await Task.Delay(delay, lifetime.Token);
+            }
+            catch (OperationCanceledException)
+            {
+                lock (uiDisplayLock)
+                    uiFlushScheduled = false;
+                return;
+            }
+
+            await FlushPendingDisplayAsync(generation);
+        }
+
+        private static async Task FlushPendingDisplayAsync(long generation)
+        {
+            PendingDisplayUpdate? toRender;
+            lock (uiDisplayLock)
+            {
+                uiFlushScheduled = false;
+                if (generation != uiDisplayGeneration || pendingUiDisplay == null)
+                    return;
+                toRender = pendingUiDisplay;
+                pendingUiDisplay = null;
+                lastUiFlushUtc = DateTimeOffset.UtcNow;
+            }
+
+            await ApplyDisplayUpdateAsync(toRender);
+        }
+
+        private static async Task FlushDisplayUpdateImmediatelyAsync(PendingDisplayUpdate display)
+        {
+            lock (uiDisplayLock)
+            {
+                uiDisplayGeneration++;
+                pendingUiDisplay = null;
+                uiFlushScheduled = false;
+                lastUiFlushUtc = DateTimeOffset.UtcNow;
+            }
+
+            await ApplyDisplayUpdateAsync(display);
+        }
+
+        private static void InvalidatePendingUiDisplay(bool resetRenderedState = false)
+        {
+            lock (uiDisplayLock)
+            {
+                uiDisplayGeneration++;
+                pendingUiDisplay = null;
+                uiFlushScheduled = false;
+                if (resetRenderedState)
+                {
+                    lastRenderedSentenceId = null;
+                    lastRenderedRevision = 0;
+                    lastRenderedText = string.Empty;
+                    lastRenderedLatencyMs = 0;
+                }
+            }
+        }
+
+        private static async Task ApplyDisplayUpdateAsync(PendingDisplayUpdate display)
+        {
+            if (string.IsNullOrWhiteSpace(display.Text))
+                return;
+
+            await RunOnUiAsync(() =>
+            {
+                if (!scheduler.CanDisplayUpdate(display.Request, markAsDisplayed: false))
+                    return;
+
+                long effectiveLatencyMs;
+                lock (uiDisplayLock)
+                {
+                    // Avoid collapsing already-displayed text back to a tiny 1-2 char streaming prefix
+                    // when a newer revision of the same sentence begins streaming.
+                    if (display.IsStreamingDelta &&
+                        !display.IsError &&
+                        lastRenderedSentenceId == display.Request.SentenceId &&
+                        display.Request.Revision > lastRenderedRevision &&
+                        lastRenderedText.Length > 0 &&
+                        display.Text.Length < Math.Max(1, lastRenderedText.Length - 2))
+                    {
+                        return;
+                    }
+
+                    effectiveLatencyMs = display.ElapsedMilliseconds > 0
+                        ? display.ElapsedMilliseconds
+                        : (lastRenderedSentenceId == display.Request.SentenceId ? lastRenderedLatencyMs : 0);
+
+                    lastRenderedSentenceId = display.Request.SentenceId;
+                    lastRenderedRevision = display.Request.Revision;
+                    lastRenderedText = display.Text;
+                    if (effectiveLatencyMs > 0)
+                        lastRenderedLatencyMs = effectiveLatencyMs;
+                }
+
+                if (!scheduler.CanDisplayUpdate(display.Request, markAsDisplayed: true))
+                    return;
+
+                Caption.IsTranslationProvisional = display.IsProvisional;
+                if (display.IsError)
+                {
+                    Caption.TranslatedCaption = display.Text;
+                    Caption.DisplayTranslatedCaption = TextUtil.ShortenDisplaySentence(
+                        display.Text, TextUtil.VERYLONG_THRESHOLD);
+                    Caption.OverlayNoticePrefix = string.Empty;
+                    Caption.OverlayCurrentTranslation = display.Text;
+                    return;
+                }
+
+                string noticePrefix = FormatNoticePrefix(Setting.MainWindow.LatencyShow, effectiveLatencyMs);
+                string shortened = TextUtil.ShortenDisplaySentence(display.Text, TextUtil.VERYLONG_THRESHOLD);
+                string displayText = noticePrefix.Length > 0
+                    ? $"{noticePrefix} {shortened}"
+                    : shortened;
+
+                Caption.TranslatedCaption = display.Text;
+                Caption.DisplayTranslatedCaption = displayText;
+                Caption.OverlayNoticePrefix = noticePrefix;
+                Caption.OverlayCurrentTranslation = display.Text;
+            });
+        }
+
+        internal static string FormatNoticePrefix(bool latencyShow, long latencyMilliseconds)
+        {
+            if (!latencyShow)
+                return string.Empty;
+            long clamped = Math.Max(0, latencyMilliseconds);
+            return $"[{clamped}ms]";
+        }
+
+        private static string StripPrefix(string message, string prefix)
+        {
+            string trimmed = message.Trim();
+            while (trimmed.StartsWith(prefix, StringComparison.OrdinalIgnoreCase))
+                trimmed = trimmed[prefix.Length..].TrimStart();
+            return trimmed.Length > 0 ? trimmed : "Translation did not complete.";
+        }
+
+        private static void BeginNewSession(bool clearContexts, bool resetTracker)
+        {
+            InvalidatePendingUiDisplay(resetRenderedState: true);
+            scheduler.ResetSession();
+            if (resetTracker)
+                sentenceTracker.Reset();
+            translationTaskQueue.CancelAll();
+            if (clearContexts)
+                UpdateCaption(Caption.ClearContexts);
+            UpdateCaption(() =>
+            {
+                Caption.SetCurrentDisplaySentence(null, null);
+                Caption.IsTranslationProvisional = false;
+                Caption.OriginalCaption = string.Empty;
+                Caption.TranslatedCaption = string.Empty;
+                Caption.DisplayOriginalCaption = string.Empty;
+                Caption.DisplayTranslatedCaption = string.Empty;
+                Caption.OverlayOriginalCaption = " ";
+                Caption.OverlayCurrentTranslation = string.Empty;
+                Caption.OverlayNoticePrefix = string.Empty;
+            });
+        }
+
+        private static string NormalizeCaption(string text)
+        {
+            text = RegexPatterns.Acronym().Replace(text, "$1$2");
+            text = RegexPatterns.AcronymWithWords().Replace(text, "$1 $2");
+            text = RegexPatterns.PunctuationSpace().Replace(text, "$1 ");
+            text = RegexPatterns.CJPunctuationSpace().Replace(text, "$1");
+            return TextUtil.ReplaceNewlines(text, TextUtil.MEDIUM_THRESHOLD);
+        }
+
+        private static void UpdateCaption(Action action)
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.CheckAccess())
+                action();
+            else
+                dispatcher.BeginInvoke(action);
+        }
+
+        private static Task RunOnUiAsync(Action action)
+        {
+            var dispatcher = Application.Current?.Dispatcher;
+            if (dispatcher == null || dispatcher.CheckAccess())
+            {
+                action();
+                return Task.CompletedTask;
+            }
+            return dispatcher.InvokeAsync(action).Task;
+        }
+
+        private static void Wait(int milliseconds)
+        {
+            lifetime.Token.WaitHandle.WaitOne(milliseconds);
+        }
+
+        private sealed record PendingDisplayUpdate(
+            TranslationRequest Request,
+            string Text,
+            bool IsProvisional,
+            bool IsStreamingDelta,
+            bool IsError,
+            long ElapsedMilliseconds);
     }
 }

@@ -1,6 +1,8 @@
+using System.Runtime.CompilerServices;
 using System.Runtime.Versioning;
 using System.Windows;
 
+[assembly: InternalsVisibleTo("LiveCaptionsTranslator.Tests")]
 [assembly: SupportedOSPlatform("windows7.0")]
 [assembly: ThemeInfo(
     ResourceDictionaryLocation.None,            //where theme specific resource dictionaries are located

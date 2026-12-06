@@ -32,6 +32,10 @@ namespace LiveCaptionsTranslator.models
 
         private Dictionary<string, List<TranslateAPIConfig>> configs;
         private Dictionary<string, int> configIndices;
+        [JsonIgnore]
+        public long ConfigurationVersion { get; private set; }
+        [JsonIgnore]
+        internal Action<bool>? ActiveChangeHandler { get; set; }
 
         public int MaxIdleInterval => maxIdleInterval;
         public int MaxSyncInterval
@@ -218,6 +222,82 @@ namespace LiveCaptionsTranslator.models
                 { "MTranServer", 0 },
                 { "LibreTranslate", 0 }
             };
+            AttachConfigOwners();
+        }
+
+        private void AttachConfigOwners()
+        {
+            foreach (var list in configs.Values)
+            {
+                foreach (var item in list)
+                    item.Owner = this;
+            }
+        }
+
+        public TranslationSettingsSnapshot CreateTranslationSnapshot()
+        {
+            var config = this[ApiName];
+            var parameters = new Dictionary<string, string>(StringComparer.Ordinal)
+            {
+                ["AppKey"] = config is YoudaoConfig youdaoConfigValue ? youdaoConfigValue.AppKey : string.Empty,
+                ["AppId"] = config is BaiduConfig baiduConfigValue ? baiduConfigValue.AppId : string.Empty,
+                ["SourceLanguage"] = config is MTranServerConfig mtranConfigValue ? mtranConfigValue.SourceLanguage : string.Empty
+            };
+
+            string apiSecret = config switch
+            {
+                YoudaoConfig youdaoSecretConfig => youdaoSecretConfig.AppSecret,
+                BaiduConfig baiduSecretConfig => baiduSecretConfig.AppSecret,
+                _ => string.Empty
+            };
+
+            var llmConfig = config as BaseLLMConfig;
+            var protocol = OpenAIProtocol.ChatCompletions;
+            var stream = false;
+            if (config is OpenAIConfig openAIConfig)
+            {
+                Enum.TryParse(openAIConfig.Protocol, ignoreCase: true, out protocol);
+                stream = openAIConfig.Stream;
+            }
+
+            string apiKey = config switch
+            {
+                OpenAIConfig openAIKeyConfig => openAIKeyConfig.ApiKey,
+                OpenRouterConfig openRouterConfig => openRouterConfig.ApiKey,
+                DeepLConfig deepLConfig => deepLConfig.ApiKey,
+                MTranServerConfig mtranKeyConfig => mtranKeyConfig.ApiKey,
+                LibreTranslateConfig libreConfig => libreConfig.ApiKey,
+                _ => string.Empty
+            };
+            string apiUrl = config switch
+            {
+                OpenAIConfig openAIUrlConfig => openAIUrlConfig.ApiUrl,
+                OllamaConfig ollamaUrlConfig => ollamaUrlConfig.ApiUrl,
+                LMStudioConfig lmStudioConfig => lmStudioConfig.ApiUrl,
+                DeepLConfig deepLUrlConfig => deepLUrlConfig.ApiUrl,
+                YoudaoConfig youdaoUrlConfig => youdaoUrlConfig.ApiUrl,
+                MTranServerConfig mtranUrlConfig => mtranUrlConfig.ApiUrl,
+                BaiduConfig baiduUrlConfig => baiduUrlConfig.ApiUrl,
+                LibreTranslateConfig libreUrlConfig => libreUrlConfig.ApiUrl,
+                _ => string.Empty
+            };
+
+            return new TranslationSettingsSnapshot(
+                ApiName,
+                ConfigIndices.TryGetValue(ApiName, out var configIndex) ? configIndex : 0,
+                TargetLanguage,
+                Prompt,
+                ContextAware,
+                llmConfig?.ModelName ?? string.Empty,
+                llmConfig?.Temperature ?? 0,
+                apiKey,
+                apiUrl,
+                config is OllamaConfig ollamaConfig ? ollamaConfig.Keep_alive : 0,
+                protocol,
+                stream,
+                ConfigurationVersion,
+                parameters,
+                apiSecret);
         }
 
         public static Setting Load()
@@ -274,6 +354,13 @@ namespace LiveCaptionsTranslator.models
                     setting.ConfigIndices[key] = 0;
             }
 
+            if (setting.Configs.TryGetValue("OpenAI", out var openAIConfigs))
+            {
+                foreach (var openAIConfig in openAIConfigs.OfType<OpenAIConfig>())
+                    openAIConfig.SetApiUrlSilently(TranslateAPI.NormalizeOpenAIBaseUrl(openAIConfig.ApiUrl));
+            }
+
+            setting.AttachConfigOwners();
             return setting;
         }
 
@@ -295,10 +382,30 @@ namespace LiveCaptionsTranslator.models
             }
         }
 
+        internal void NotifyConfigChanged(TranslateAPIConfig? changedConfig = null)
+        {
+            ConfigurationVersion++;
+            bool affectsActive = changedConfig == null || ReferenceEquals(this[ApiName], changedConfig);
+            ActiveChangeHandler?.Invoke(affectsActive);
+        }
+
         public void OnPropertyChanged([CallerMemberName] string? propName = null)
         {
+            bool affectsTranslation = propName is not (
+                nameof(WindowBounds) or
+                nameof(MainWindow) or
+                nameof(OverlayWindow) or
+                nameof(IgnoredUpdateVersion) or
+                nameof(DisplaySentences) or
+                nameof(MaxSyncInterval));
+
+            if (affectsTranslation)
+                ConfigurationVersion++;
+            if (propName == nameof(Configs))
+                AttachConfigOwners();
+
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propName));
-            Translator.Setting?.Save();
+            ActiveChangeHandler?.Invoke(affectsTranslation);
         }
 
         public static bool IsConfigExist()

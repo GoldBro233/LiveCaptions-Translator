@@ -81,6 +81,8 @@ Windows' built-in LiveCaptions is easy to use, uses few resources, and has extre
 
   </div>
 
+For OpenAI, choose either **Chat Completions** or **Responses** in the settings and enter the Base URL ending in `/v1` (for example, `https://api.openai.com/v1`). The selected protocol appends `/chat/completions` or `/responses` automatically. Enable **Streaming** only when the selected endpoint supports it. Existing full endpoint URLs are normalized for compatibility. OpenRouter, Ollama, and LM Studio currently keep their existing complete-response paths; the new streaming event handling is limited to the OpenAI protocols.
+
   It's strongly recommended using **LLM-based** translation engines, as LLMs excel at handling incomplete sentences and are adept at understanding context.
 
 - **🪟 Overlay Window**

@@ -30,12 +30,15 @@ namespace LiveCaptionsTranslator.models
             { "ar-SA", "ar-SA" },
         };
 
+        [JsonIgnore]
+        internal Setting? Owner { get; set; }
+
         public event PropertyChangedEventHandler? PropertyChanged;
 
         public void OnPropertyChanged([CallerMemberName] string propName = "")
         {
             PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propName));
-            Translator.Setting?.Save();
+            Owner?.NotifyConfigChanged(this);
         }
     }
 
@@ -140,6 +143,8 @@ namespace LiveCaptionsTranslator.models
 
         private string apiKey = "";
         private string apiUrl = "";
+        private string protocol = "ChatCompletions";
+        private bool stream = false;
 
         public string ApiKey
         {
@@ -157,6 +162,28 @@ namespace LiveCaptionsTranslator.models
             {
                 apiUrl = value;
                 OnPropertyChanged("ApiUrl");
+            }
+        }
+        internal void SetApiUrlSilently(string value)
+        {
+            apiUrl = value;
+        }
+        public string Protocol
+        {
+            get => protocol;
+            set
+            {
+                protocol = value;
+                OnPropertyChanged("Protocol");
+            }
+        }
+        public bool Stream
+        {
+            get => stream;
+            set
+            {
+                stream = value;
+                OnPropertyChanged("Stream");
             }
         }
     }

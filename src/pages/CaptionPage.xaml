@@ -52,9 +52,19 @@
                 Cursor="Hand"
                 FontSize="18"
                 MouseLeftButtonDown="TextBlock_MouseLeftButtonDown"
-                Style="{StaticResource CaptionBlockStyle}"
                 Text="{Binding DisplayTranslatedCaption, UpdateSourceTrigger=PropertyChanged}"
-                ToolTip="Click to Copy, Ctrl+Scroll to Resize Font" />
+                ToolTip="Click to Copy, Ctrl+Scroll to Resize Font">
+                <TextBlock.Style>
+                    <Style BasedOn="{StaticResource CaptionBlockStyle}" TargetType="TextBlock">
+                        <Setter Property="Opacity" Value="1.0" />
+                        <Style.Triggers>
+                            <DataTrigger Binding="{Binding IsTranslationProvisional}" Value="True">
+                                <Setter Property="Opacity" Value="0.86" />
+                            </DataTrigger>
+                        </Style.Triggers>
+                    </Style>
+                </TextBlock.Style>
+            </TextBlock>
         </ui:Card>
 
         <ui:Card
