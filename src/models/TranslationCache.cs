@@ -1,6 +1,9 @@
 namespace LiveCaptionsTranslator.models
 {
-    public sealed class TranslationCache
+    public sealed class TranslationCache(
+        int capacity = TranslationCache.Capacity,
+        TimeSpan? entryLifetime = null,
+        Func<DateTimeOffset>? clock = null)
     {
         public const int Capacity = 64;
         public static readonly TimeSpan EntryLifetime = TimeSpan.FromMinutes(10);
@@ -8,19 +11,9 @@ namespace LiveCaptionsTranslator.models
         private readonly object sync = new();
         private readonly Dictionary<string, CacheEntry> entries = new(StringComparer.Ordinal);
         private readonly LinkedList<string> order = new();
-        private readonly int capacity;
-        private readonly TimeSpan entryLifetime;
-        private readonly Func<DateTimeOffset> clock;
-
-        public TranslationCache(
-            int capacity = Capacity,
-            TimeSpan? entryLifetime = null,
-            Func<DateTimeOffset>? clock = null)
-        {
-            this.capacity = Math.Max(1, capacity);
-            this.entryLifetime = entryLifetime ?? EntryLifetime;
-            this.clock = clock ?? (() => DateTimeOffset.UtcNow);
-        }
+        private readonly int maxEntries = Math.Max(1, capacity);
+        private readonly TimeSpan lifetime = entryLifetime ?? EntryLifetime;
+        private readonly Func<DateTimeOffset> nowFunc = clock ?? (() => DateTimeOffset.UtcNow);
 
         public bool TryGet(string key, out string value)
         {
@@ -28,17 +21,16 @@ namespace LiveCaptionsTranslator.models
             {
                 if (!entries.TryGetValue(key, out var entry))
                 {
-                    value = string.Empty;
+                    value = "";
                     return false;
                 }
-
-                if (clock() - entry.CreatedAt > entryLifetime)
+                if (nowFunc() - entry.CreatedAt > lifetime)
                 {
-                    Remove(key, entry);
-                    value = string.Empty;
+                    entries.Remove(key);
+                    order.Remove(entry.Node);
+                    value = "";
                     return false;
                 }
-
                 order.Remove(entry.Node);
                 order.AddFirst(entry.Node);
                 value = entry.Value;
@@ -50,10 +42,9 @@ namespace LiveCaptionsTranslator.models
         {
             if (string.IsNullOrWhiteSpace(value))
                 return;
-
             lock (sync)
             {
-                var now = clock();
+                var now = nowFunc();
                 if (entries.TryGetValue(key, out var existing))
                 {
                     existing.Value = value;
@@ -63,38 +54,20 @@ namespace LiveCaptionsTranslator.models
                     return;
                 }
 
-                var node = order.AddFirst(key);
-                entries[key] = new CacheEntry(value, now, node);
-                while (entries.Count > capacity)
+                entries[key] = new(value, now, order.AddFirst(key));
+                while (entries.Count > maxEntries && order.Last is { } last)
                 {
-                    var last = order.Last;
-                    if (last == null)
-                        break;
-                    var lastKey = last.Value;
                     order.RemoveLast();
-                    entries.Remove(lastKey);
+                    entries.Remove(last.Value);
                 }
             }
         }
 
-        private void Remove(string key, CacheEntry entry)
+        private sealed class CacheEntry(string value, DateTimeOffset createdAt, LinkedListNode<string> node)
         {
-            entries.Remove(key);
-            order.Remove(entry.Node);
-        }
-
-        private sealed class CacheEntry
-        {
-            public string Value { get; set; }
-            public DateTimeOffset CreatedAt { get; set; }
-            public LinkedListNode<string> Node { get; }
-
-            public CacheEntry(string value, DateTimeOffset createdAt, LinkedListNode<string> node)
-            {
-                Value = value;
-                CreatedAt = createdAt;
-                Node = node;
-            }
+            public string Value { get; set; } = value;
+            public DateTimeOffset CreatedAt { get; set; } = createdAt;
+            public LinkedListNode<string> Node { get; } = node;
         }
     }
 }

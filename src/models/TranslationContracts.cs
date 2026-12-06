@@ -1,26 +1,12 @@
+using System.Globalization;
 using System.Text;
 
 namespace LiveCaptionsTranslator.models
 {
-    public enum OpenAIProtocol
-    {
-        ChatCompletions,
-        Responses
-    }
+    public enum OpenAIProtocol { ChatCompletions, Responses }
+    public enum TranslationUpdateKind { Text, Completed, Failed, Incomplete }
 
-    public enum TranslationUpdateKind
-    {
-        Text,
-        Completed,
-        Failed,
-        Incomplete
-    }
-
-    public sealed record TranslationUpdate(
-        TranslationUpdateKind Kind,
-        string Text = "",
-        string? Error = null);
-
+    public sealed record TranslationUpdate(TranslationUpdateKind Kind, string Text = "", string? Error = null);
     public sealed record TranslationContext(string SourceText, string TranslatedText);
 
     public sealed record TranslationSettingsSnapshot(
@@ -40,8 +26,7 @@ namespace LiveCaptionsTranslator.models
         IReadOnlyDictionary<string, string> Parameters,
         string ApiSecret = "")
     {
-        public string Parameter(string name) =>
-            Parameters.TryGetValue(name, out var value) ? value : string.Empty;
+        public string Parameter(string name) => Parameters.TryGetValue(name, out var value) ? value : "";
     }
 
     public sealed record TranslationRequest(
@@ -57,48 +42,38 @@ namespace LiveCaptionsTranslator.models
         {
             get
             {
-                var builder = new StringBuilder();
-                Append(builder, Settings.ApiName);
-                Append(builder, Settings.ConfigIndex.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                Append(builder, Settings.ConfigurationVersion.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                Append(builder, Settings.Protocol.ToString());
-                Append(builder, Settings.ApiUrl);
-                Append(builder, Settings.ModelName);
-                Append(builder, Settings.TargetLanguage);
-                Append(builder, Settings.Prompt);
-                Append(builder, Settings.ContextAware.ToString());
-                Append(builder, Settings.Temperature.ToString("R", System.Globalization.CultureInfo.InvariantCulture));
-                Append(builder, Settings.KeepAlive.ToString(System.Globalization.CultureInfo.InvariantCulture));
-                Append(builder, Settings.Stream.ToString());
-                foreach (var parameter in Settings.Parameters.OrderBy(item => item.Key, StringComparer.Ordinal))
-                {
-                    Append(builder, parameter.Key);
-                    Append(builder, parameter.Value);
-                }
-                Append(builder, Text);
-                foreach (var context in Contexts)
-                {
-                    Append(builder, context.SourceText);
-                    Append(builder, context.TranslatedText);
-                }
-                return builder.ToString();
-            }
-        }
+                var sb = new StringBuilder();
+                void Add(string v) => sb.Append(v.Length).Append(':').Append(v).Append('|');
 
-        private static void Append(StringBuilder builder, string value)
-        {
-            builder.Append(value.Length).Append(':').Append(value).Append('|');
+                var s = Settings;
+                Add(s.ApiName);
+                Add(s.ConfigIndex.ToString(CultureInfo.InvariantCulture));
+                Add(s.ConfigurationVersion.ToString(CultureInfo.InvariantCulture));
+                Add(s.Protocol.ToString());
+                Add(s.ApiUrl);
+                Add(s.ModelName);
+                Add(s.TargetLanguage);
+                Add(s.Prompt);
+                Add(s.ContextAware.ToString());
+                Add(s.Temperature.ToString("R", CultureInfo.InvariantCulture));
+                Add(s.KeepAlive.ToString(CultureInfo.InvariantCulture));
+                Add(s.Stream.ToString());
+                foreach (var (k, v) in s.Parameters.OrderBy(p => p.Key, StringComparer.Ordinal))
+                {
+                    Add(k);
+                    Add(v);
+                }
+                Add(Text);
+                foreach (var c in Contexts)
+                {
+                    Add(c.SourceText);
+                    Add(c.TranslatedText);
+                }
+                return sb.ToString();
+            }
         }
     }
 
-    public sealed record CaptionSentence(
-        long Id,
-        int Revision,
-        string Text,
-        bool IsFinal,
-        bool Changed);
-
-    public sealed record CaptionSnapshot(
-        IReadOnlyList<CaptionSentence> Sentences,
-        bool SourceReset);
+    public sealed record CaptionSentence(long Id, int Revision, string Text, bool IsFinal, bool Changed);
+    public sealed record CaptionSnapshot(IReadOnlyList<CaptionSentence> Sentences, bool SourceReset);
 }

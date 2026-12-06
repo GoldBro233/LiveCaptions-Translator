@@ -4,11 +4,7 @@ using LiveCaptionsTranslator.utils;
 
 namespace LiveCaptionsTranslator.models
 {
-    internal sealed record ReusedTranslation(
-        TranslationRequest Request,
-        string TranslatedText,
-        long ElapsedMilliseconds);
-
+    internal sealed record ReusedTranslation(TranslationRequest Request, string TranslatedText, long ElapsedMilliseconds);
     internal sealed record ScheduledWork(
         IReadOnlyList<(Guid SessionId, long SentenceId)> Cancellations,
         IReadOnlyList<TranslationRequest> RequestsToStart,
@@ -28,24 +24,16 @@ namespace LiveCaptionsTranslator.models
 
         private readonly object stateLock = new();
         private readonly Dictionary<long, PendingCaption> pending = new();
-        private readonly Dictionary<long, TrackedSentenceState> trackedSentences = new();
-        private readonly Dictionary<long, int> latestRevisions = new();
+        private readonly Dictionary<long, TrackedSentence> tracked = new();
         private readonly Dictionary<long, int> displayedRevisions = new();
-        private readonly Dictionary<long, ActiveRequestState> activeRequests = new();
-        private readonly Dictionary<long, CompletedTranslationState> completedTranslations = new();
+        private readonly Dictionary<long, ActiveRequest> activeRequests = new();
+        private readonly Dictionary<long, CompletedTranslation> completedTranslations = new();
         private readonly HashSet<long> committedSentences = new();
 
         private Guid sessionId = Guid.NewGuid();
         private long? currentSentenceId;
 
-        public Guid SessionId
-        {
-            get
-            {
-                lock (stateLock)
-                    return sessionId;
-            }
-        }
+        public Guid SessionId { get { lock (stateLock) return sessionId; } }
 
         public void ResetSession()
         {
@@ -54,8 +42,7 @@ namespace LiveCaptionsTranslator.models
                 sessionId = Guid.NewGuid();
                 currentSentenceId = null;
                 pending.Clear();
-                trackedSentences.Clear();
-                latestRevisions.Clear();
+                tracked.Clear();
                 displayedRevisions.Clear();
                 activeRequests.Clear();
                 completedTranslations.Clear();
@@ -73,29 +60,21 @@ namespace LiveCaptionsTranslator.models
             }
         }
 
-        public void ScheduleSentence(CaptionSentence sentence, DateTimeOffset now)
+        public void ScheduleSentence(CaptionSentence s, DateTimeOffset now)
         {
             lock (stateLock)
             {
-                latestRevisions[sentence.Id] = sentence.Revision;
-                trackedSentences[sentence.Id] = new TrackedSentenceState(
-                    sentence.Id,
-                    sentence.Revision,
-                    sentence.Text,
-                    sentence.IsFinal);
-
-                if (pending.TryGetValue(sentence.Id, out var existing))
+                tracked[s.Id] = new TrackedSentence(s.Id, s.Revision, s.Text, s.IsFinal);
+                if (pending.TryGetValue(s.Id, out var existing))
                 {
-                    bool textOrRevisionChanged = existing.Revision != sentence.Revision ||
-                        !string.Equals(existing.Text, sentence.Text, StringComparison.Ordinal);
-                    if (textOrRevisionChanged)
+                    if (existing.Revision != s.Revision || !string.Equals(existing.Text, s.Text, StringComparison.Ordinal))
                     {
-                        existing.Revision = sentence.Revision;
-                        existing.Text = sentence.Text;
+                        existing.Revision = s.Revision;
+                        existing.Text = s.Text;
                         existing.LastChangedAt = now;
                         existing.FirstUnsentChangeAt ??= now;
                     }
-                    if (sentence.IsFinal && !existing.IsFinal)
+                    if (s.IsFinal && !existing.IsFinal)
                     {
                         existing.IsFinal = true;
                         existing.FirstUnsentChangeAt ??= now;
@@ -103,12 +82,7 @@ namespace LiveCaptionsTranslator.models
                 }
                 else
                 {
-                    pending[sentence.Id] = new PendingCaption(
-                        sentence.Id,
-                        sentence.Revision,
-                        sentence.Text,
-                        sentence.IsFinal,
-                        now);
+                    pending[s.Id] = new PendingCaption(s.Id, s.Revision, s.Text, s.IsFinal, now);
                 }
             }
         }
@@ -117,41 +91,30 @@ namespace LiveCaptionsTranslator.models
         {
             lock (stateLock)
             {
-                if (!currentSentenceId.HasValue ||
-                    !pending.TryGetValue(currentSentenceId.Value, out var item) ||
-                    item.IsFinal)
-                    return false;
-
-                if (now - item.LastChangedAt < PauseFinalizeDelay)
+                if (!currentSentenceId.HasValue || !pending.TryGetValue(currentSentenceId.Value, out var item) ||
+                    item.IsFinal || now - item.LastChangedAt < PauseFinalizeDelay)
                     return false;
 
                 item.IsFinal = true;
                 item.FirstUnsentChangeAt ??= now;
-                if (trackedSentences.TryGetValue(item.SentenceId, out var tracked))
-                    trackedSentences[item.SentenceId] = tracked with { IsFinal = true };
+                if (tracked.TryGetValue(item.SentenceId, out var t))
+                    tracked[item.SentenceId] = t with { IsFinal = true };
                 return true;
             }
         }
 
-        public void RecordCompletedTranslation(
-            TranslationRequest request,
-            string translatedText,
-            long elapsedMilliseconds)
+        public void RecordCompletedTranslation(TranslationRequest request, string translatedText, long elapsedMilliseconds)
         {
             if (string.IsNullOrWhiteSpace(translatedText))
                 return;
-
             lock (stateLock)
             {
-                if (request.SessionId != sessionId)
-                    return;
-
-                completedTranslations[request.SentenceId] = new CompletedTranslationState(
-                    NormalizeNeutralPunctuation(request.Text),
-                    translatedText,
-                    request.Settings.ConfigurationVersion,
-                    BuildContextSignature(request.Contexts),
-                    elapsedMilliseconds);
+                if (request.SessionId == sessionId)
+                {
+                    completedTranslations[request.SentenceId] = new(
+                        NormalizeNeutral(request.Text), translatedText,
+                        request.Settings.ConfigurationVersion, BuildContextSignature(request.Contexts), elapsedMilliseconds);
+                }
             }
         }
 
@@ -162,466 +125,268 @@ namespace LiveCaptionsTranslator.models
             Func<Guid, long, IReadOnlyList<TranslationContext>> contextProvider,
             Func<TranslationSettingsSnapshot> settingsProvider)
         {
-            var cancellations = new List<(Guid SessionId, long SentenceId)>();
-            var requestsToStart = new List<TranslationRequest>();
-            var reusedCompletions = new List<ReusedTranslation>();
+            var cancellations = new List<(Guid, long)>();
+            var toStart = new List<TranslationRequest>();
+            var reused = new List<ReusedTranslation>();
 
             lock (stateLock)
             {
-                var readyCandidates = pending.Values
-                    .Where(item => IsReadyToSubmit(item, now, throttle))
-                    .OrderBy(item => item.SentenceId)
-                    .ToList();
-
-                if (readyCandidates.Count == 0)
-                    return new ScheduledWork(cancellations, requestsToStart, reusedCompletions);
+                var ready = pending.Values.Where(item => IsReady(item, now, throttle)).OrderBy(item => item.SentenceId).ToList();
+                if (ready.Count == 0)
+                    return new(cancellations, toStart, reused);
 
                 if (contextAware)
                 {
-                    DequeueWithContextLocked(
-                        readyCandidates,
-                        now,
-                        contextProvider,
-                        settingsProvider,
-                        cancellations,
-                        requestsToStart,
-                        reusedCompletions);
+                    var earliest = ready[0];
+                    if (activeRequests.Count > 0)
+                    {
+                        if (earliest.SentenceId < activeRequests.Keys.Min())
+                        {
+                            foreach (var active in activeRequests.Values)
+                            {
+                                cancellations.Add((active.Request.SessionId, active.Request.SentenceId));
+                                if (pending.TryGetValue(active.Request.SentenceId, out var ap))
+                                    ap.ContextInvalidated = true;
+                            }
+                            activeRequests.Clear();
+                        }
+                        else if (activeRequests.TryGetValue(earliest.SentenceId, out var same) && ShouldPreempt(same, earliest, now))
+                        {
+                            cancellations.Add((same.Request.SessionId, same.Request.SentenceId));
+                            activeRequests.Remove(earliest.SentenceId);
+                        }
+                        else
+                        {
+                            return new(cancellations, toStart, reused);
+                        }
+                    }
+                    DispatchLocked(earliest, now, contextProvider, settingsProvider, toStart, reused);
                 }
                 else
                 {
-                    DequeueWithoutContextLocked(
-                        readyCandidates,
-                        now,
-                        contextProvider,
-                        settingsProvider,
-                        cancellations,
-                        requestsToStart,
-                        reusedCompletions);
+                    foreach (var c in ready)
+                    {
+                        if (!activeRequests.TryGetValue(c.SentenceId, out var active) || !ShouldPreempt(active, c, now))
+                            continue;
+                        cancellations.Add((active.Request.SessionId, active.Request.SentenceId));
+                        activeRequests.Remove(c.SentenceId);
+                        DispatchLocked(c, now, contextProvider, settingsProvider, toStart, reused);
+                    }
+
+                    while (activeRequests.Count < MaxConcurrentSentencesWithoutContext)
+                    {
+                        var next = (currentSentenceId.HasValue
+                            ? ready.FirstOrDefault(i => i.SentenceId == currentSentenceId.Value && !activeRequests.ContainsKey(i.SentenceId) && NeedsSubmission(i))
+                            : null) ?? ready.FirstOrDefault(i => !activeRequests.ContainsKey(i.SentenceId) && NeedsSubmission(i));
+                        if (next == null)
+                            break;
+                        DispatchLocked(next, now, contextProvider, settingsProvider, toStart, reused);
+                    }
                 }
             }
-
-            return new ScheduledWork(cancellations, requestsToStart, reusedCompletions);
+            return new(cancellations, toStart, reused);
         }
 
-        public bool IsActiveSession(TranslationRequest request)
-        {
-            lock (stateLock)
-                return request.SessionId == sessionId;
-        }
+        public bool IsActiveSession(TranslationRequest req) { lock (stateLock) return req.SessionId == sessionId; }
 
-        public bool CanDisplayUpdate(TranslationRequest request, bool markAsDisplayed)
+        public bool CanDisplayUpdate(TranslationRequest req, bool markAsDisplayed)
         {
             lock (stateLock)
             {
-                if (request.SessionId != sessionId || currentSentenceId != request.SentenceId)
+                if (req.SessionId != sessionId || currentSentenceId != req.SentenceId)
                     return false;
-
-                if (displayedRevisions.TryGetValue(request.SentenceId, out var shownRevision) &&
-                    request.Revision < shownRevision)
+                if (displayedRevisions.TryGetValue(req.SentenceId, out var shown) && req.Revision < shown)
                     return false;
-
                 if (markAsDisplayed)
-                    displayedRevisions[request.SentenceId] = request.Revision;
+                    displayedRevisions[req.SentenceId] = req.Revision;
                 return true;
             }
         }
 
-        public bool IsLatestRevision(TranslationRequest request)
+        public bool IsLatestRevision(TranslationRequest req)
         {
             lock (stateLock)
-            {
-                return request.SessionId == sessionId &&
-                    latestRevisions.TryGetValue(request.SentenceId, out var revision) &&
-                    revision == request.Revision;
-            }
+                return req.SessionId == sessionId && tracked.TryGetValue(req.SentenceId, out var t) && t.Revision == req.Revision;
         }
 
-        public bool CanCommitFinal(TranslationRequest request)
+        public bool CanCommitFinal(TranslationRequest req) => req.IsFinal && IsLatestRevision(req);
+
+        public bool MarkCommitted(TranslationRequest req)
         {
             lock (stateLock)
-            {
-                return request.SessionId == sessionId &&
-                    request.IsFinal &&
-                    latestRevisions.TryGetValue(request.SentenceId, out var revision) &&
-                    revision == request.Revision;
-            }
+                return req.SessionId == sessionId && !committedSentences.Add(req.SentenceId);
         }
 
-        public bool MarkCommitted(TranslationRequest request)
+        public void FinishRequest(TranslationRequest req)
         {
             lock (stateLock)
             {
-                if (request.SessionId != sessionId)
-                    return false;
-                return !committedSentences.Add(request.SentenceId);
-            }
-        }
-
-        public void FinishRequest(TranslationRequest request)
-        {
-            lock (stateLock)
-            {
-                if (request.SessionId != sessionId)
+                if (req.SessionId != sessionId)
                     return;
+                if (activeRequests.TryGetValue(req.SentenceId, out var active) &&
+                    active.Request.SessionId == req.SessionId &&
+                    active.Request.Revision == req.Revision &&
+                    active.Request.IsFinal == req.IsFinal)
+                    activeRequests.Remove(req.SentenceId);
 
-                if (activeRequests.TryGetValue(request.SentenceId, out var active) &&
-                    active.Request.SessionId == request.SessionId &&
-                    active.Request.Revision == request.Revision &&
-                    active.Request.IsFinal == request.IsFinal)
-                {
-                    activeRequests.Remove(request.SentenceId);
-                }
-
-                if (request.IsFinal &&
-                    pending.TryGetValue(request.SentenceId, out var item) &&
-                    item.Revision == request.Revision &&
-                    !item.ContextInvalidated)
-                {
-                    pending.Remove(request.SentenceId);
-                }
+                if (req.IsFinal && pending.TryGetValue(req.SentenceId, out var item) &&
+                    item.Revision == req.Revision && !item.ContextInvalidated)
+                    pending.Remove(req.SentenceId);
             }
         }
 
         public IReadOnlyList<(Guid SessionId, long SentenceId)> InvalidateDependentSentences(
-            Guid targetSessionId,
-            long revisedSentenceId,
-            int maxContexts,
-            DateTimeOffset now)
+            Guid targetSessionId, long revisedSentenceId, int maxContexts, DateTimeOffset now)
         {
-            var cancellations = new List<(Guid SessionId, long SentenceId)>();
+            var cancellations = new List<(Guid, long)>();
             lock (stateLock)
             {
                 if (targetSessionId != sessionId)
                     return cancellations;
 
-                var laterActiveIds = activeRequests.Keys
-                    .Where(id => id > revisedSentenceId)
-                    .ToList();
-                foreach (long id in laterActiveIds)
+                foreach (long id in activeRequests.Keys.Where(id => id > revisedSentenceId).ToList())
                 {
-                    var active = activeRequests[id];
+                    cancellations.Add((activeRequests[id].Request.SessionId, id));
                     activeRequests.Remove(id);
-                    cancellations.Add((active.Request.SessionId, id));
                 }
-
                 foreach (long id in completedTranslations.Keys.Where(id => id > revisedSentenceId).ToList())
                     completedTranslations.Remove(id);
 
-                foreach (var item in pending.Values)
+                foreach (var item in pending.Values.Where(i => i.SentenceId > revisedSentenceId && i.SubmittedRevision > 0))
                 {
-                    if (item.SentenceId > revisedSentenceId && item.SubmittedRevision > 0)
-                    {
-                        item.ContextInvalidated = true;
-                        item.FirstUnsentChangeAt ??= now;
-                    }
+                    item.ContextInvalidated = true;
+                    item.FirstUnsentChangeAt ??= now;
                 }
 
-                int maxAffected = Math.Max(1, maxContexts);
-                foreach (var tracked in trackedSentences.Values
-                    .Where(item => item.SentenceId > revisedSentenceId)
-                    .OrderBy(item => item.SentenceId)
-                    .Take(maxAffected))
+                foreach (var t in tracked.Values.Where(i => i.SentenceId > revisedSentenceId).OrderBy(i => i.SentenceId).Take(Math.Max(1, maxContexts)))
                 {
-                    if (pending.TryGetValue(tracked.SentenceId, out var existing))
+                    if (pending.TryGetValue(t.SentenceId, out var existing))
                     {
                         existing.ContextInvalidated = true;
                         existing.FirstUnsentChangeAt ??= now;
                     }
                     else
                     {
-                        pending[tracked.SentenceId] = new PendingCaption(
-                            tracked.SentenceId,
-                            tracked.Revision,
-                            tracked.Text,
-                            tracked.IsFinal,
-                            now)
-                        {
-                            ContextInvalidated = true
-                        };
+                        pending[t.SentenceId] = new PendingCaption(t.SentenceId, t.Revision, t.Text, t.IsFinal, now) { ContextInvalidated = true };
                     }
                 }
             }
-
             return cancellations;
         }
 
-        private void DequeueWithContextLocked(
-            List<PendingCaption> readyCandidates,
-            DateTimeOffset now,
+        private void DispatchLocked(
+            PendingCaption c, DateTimeOffset now,
             Func<Guid, long, IReadOnlyList<TranslationContext>> contextProvider,
             Func<TranslationSettingsSnapshot> settingsProvider,
-            List<(Guid SessionId, long SentenceId)> cancellations,
-            List<TranslationRequest> requestsToStart,
-            List<ReusedTranslation> reusedCompletions)
+            List<TranslationRequest> toStart, List<ReusedTranslation> reused)
         {
-            var earliest = readyCandidates[0];
-            if (activeRequests.Count > 0)
-            {
-                long minActiveId = activeRequests.Keys.Min();
-                if (earliest.SentenceId < minActiveId)
-                {
-                    foreach (var active in activeRequests.Values.ToList())
-                    {
-                        cancellations.Add((active.Request.SessionId, active.Request.SentenceId));
-                        if (pending.TryGetValue(active.Request.SentenceId, out var activePending))
-                            activePending.ContextInvalidated = true;
-                    }
-                    activeRequests.Clear();
-                }
-                else if (activeRequests.TryGetValue(earliest.SentenceId, out var sameActive))
-                {
-                    if (!ShouldPreemptSameSentence(sameActive, earliest, now))
-                        return;
-                    cancellations.Add((sameActive.Request.SessionId, sameActive.Request.SentenceId));
-                    activeRequests.Remove(earliest.SentenceId);
-                }
-                else
-                {
-                    return;
-                }
-            }
-
-            DispatchCandidateLocked(earliest, now, contextProvider, settingsProvider, requestsToStart, reusedCompletions);
-        }
-
-        private void DequeueWithoutContextLocked(
-            List<PendingCaption> readyCandidates,
-            DateTimeOffset now,
-            Func<Guid, long, IReadOnlyList<TranslationContext>> contextProvider,
-            Func<TranslationSettingsSnapshot> settingsProvider,
-            List<(Guid SessionId, long SentenceId)> cancellations,
-            List<TranslationRequest> requestsToStart,
-            List<ReusedTranslation> reusedCompletions)
-        {
-            foreach (var candidate in readyCandidates)
-            {
-                if (!activeRequests.TryGetValue(candidate.SentenceId, out var active))
-                    continue;
-                if (!ShouldPreemptSameSentence(active, candidate, now))
-                    continue;
-
-                cancellations.Add((active.Request.SessionId, active.Request.SentenceId));
-                activeRequests.Remove(candidate.SentenceId);
-                DispatchCandidateLocked(candidate, now, contextProvider, settingsProvider, requestsToStart, reusedCompletions);
-            }
-
-            while (activeRequests.Count < MaxConcurrentSentencesWithoutContext)
-            {
-                PendingCaption? next = null;
-                if (currentSentenceId.HasValue)
-                {
-                    next = readyCandidates.FirstOrDefault(item =>
-                        item.SentenceId == currentSentenceId.Value &&
-                        !activeRequests.ContainsKey(item.SentenceId) &&
-                        NeedsSubmission(item));
-                }
-
-                next ??= readyCandidates.FirstOrDefault(item =>
-                    !activeRequests.ContainsKey(item.SentenceId) &&
-                    NeedsSubmission(item));
-                if (next == null)
-                    break;
-
-                DispatchCandidateLocked(next, now, contextProvider, settingsProvider, requestsToStart, reusedCompletions);
-            }
-        }
-
-        private void DispatchCandidateLocked(
-            PendingCaption candidate,
-            DateTimeOffset now,
-            Func<Guid, long, IReadOnlyList<TranslationContext>> contextProvider,
-            Func<TranslationSettingsSnapshot> settingsProvider,
-            List<TranslationRequest> requestsToStart,
-            List<ReusedTranslation> reusedCompletions)
-        {
-            var contexts = contextProvider(sessionId, candidate.SentenceId);
+            var contexts = contextProvider(sessionId, c.SentenceId);
             var settings = settingsProvider();
-            var request = new TranslationRequest(
-                sessionId,
-                candidate.SentenceId,
-                candidate.Revision,
-                candidate.Text,
-                candidate.IsFinal,
-                contexts,
-                settings);
+            var request = new TranslationRequest(sessionId, c.SentenceId, c.Revision, c.Text, c.IsFinal, contexts, settings);
 
-            if (candidate.IsFinal &&
-                !candidate.ContextInvalidated &&
-                completedTranslations.TryGetValue(candidate.SentenceId, out var prior) &&
+            CompletedTranslation? prior = null;
+            bool canReuse = c.IsFinal && !c.ContextInvalidated &&
+                completedTranslations.TryGetValue(c.SentenceId, out prior) &&
                 prior.ConfigurationVersion == settings.ConfigurationVersion &&
-                string.Equals(prior.NormalizedSource, NormalizeNeutralPunctuation(candidate.Text), StringComparison.Ordinal) &&
-                string.Equals(prior.ContextSignature, BuildContextSignature(contexts), StringComparison.Ordinal))
+                string.Equals(prior.NormalizedSource, NormalizeNeutral(c.Text), StringComparison.Ordinal) &&
+                string.Equals(prior.ContextSignature, BuildContextSignature(contexts), StringComparison.Ordinal);
+
+            c.LastSubmittedAt = now;
+            c.SubmittedRevision = c.Revision;
+            c.SubmittedAsFinal = c.IsFinal;
+            c.ContextInvalidated = false;
+            c.FirstUnsentChangeAt = null;
+
+            if (canReuse)
             {
-                candidate.LastSubmittedAt = now;
-                candidate.SubmittedRevision = candidate.Revision;
-                candidate.SubmittedAsFinal = true;
-                candidate.ContextInvalidated = false;
-                candidate.FirstUnsentChangeAt = null;
-                reusedCompletions.Add(new ReusedTranslation(request, prior.TranslatedText, prior.ElapsedMilliseconds));
+                reused.Add(new(request, prior!.TranslatedText, prior.ElapsedMilliseconds));
                 return;
             }
-
-            candidate.LastSubmittedAt = now;
-            candidate.SubmittedRevision = candidate.Revision;
-            candidate.SubmittedAsFinal = candidate.IsFinal;
-            candidate.ContextInvalidated = false;
-            candidate.FirstUnsentChangeAt = null;
-            activeRequests[candidate.SentenceId] = new ActiveRequestState(request, now);
-            requestsToStart.Add(request);
+            activeRequests[c.SentenceId] = new(request, now);
+            toStart.Add(request);
         }
 
-        private static bool ShouldPreemptSameSentence(
-            ActiveRequestState active,
-            PendingCaption candidate,
-            DateTimeOffset now)
+        private static bool ShouldPreempt(ActiveRequest active, PendingCaption c, DateTimeOffset now)
         {
-            if (candidate.ContextInvalidated)
+            if (c.ContextInvalidated)
                 return true;
-
-            if (candidate.IsFinal)
-            {
-                // If only neutral trailing punctuation changed (e.g. "." added) or pause-finalized
-                // with the same words already in flight, let the in-flight request finish and reuse it.
-                if (string.Equals(
-                    NormalizeNeutralPunctuation(candidate.Text),
-                    NormalizeNeutralPunctuation(active.Request.Text),
-                    StringComparison.Ordinal))
-                {
-                    return false;
-                }
-                return candidate.Revision > active.Request.Revision;
-            }
-
-            return candidate.Revision > active.Request.Revision &&
-                now - active.StartedAt >= DraftStallPreemptTimeout;
+            if (c.IsFinal)
+                return !string.Equals(NormalizeNeutral(c.Text), NormalizeNeutral(active.Request.Text), StringComparison.Ordinal)
+                    && c.Revision > active.Request.Revision;
+            return c.Revision > active.Request.Revision && now - active.StartedAt >= DraftStallPreemptTimeout;
         }
 
-        private static bool NeedsSubmission(PendingCaption item)
-        {
-            return item.ContextInvalidated ||
-                item.SubmittedRevision < item.Revision ||
-                (item.IsFinal && !item.SubmittedAsFinal);
-        }
+        private static bool NeedsSubmission(PendingCaption item) =>
+            item.ContextInvalidated || item.SubmittedRevision < item.Revision || (item.IsFinal && !item.SubmittedAsFinal);
 
-        private static bool IsReadyToSubmit(PendingCaption item, DateTimeOffset now, TimeSpan throttle)
+        private static bool IsReady(PendingCaption item, DateTimeOffset now, TimeSpan throttle)
         {
             if (!NeedsSubmission(item))
                 return false;
             if (item.IsFinal || item.ContextInvalidated)
                 return true;
-
             if (item.LastSubmittedAt == null)
-            {
-                return HasEnoughInitialContent(item.Text) ||
-                    (item.FirstUnsentChangeAt.HasValue && now - item.FirstUnsentChangeAt.Value >= InitialDraftDelay);
-            }
+                return HasEnoughInitialContent(item.Text) || (item.FirstUnsentChangeAt.HasValue && now - item.FirstUnsentChangeAt.Value >= InitialDraftDelay);
 
-            var sinceLastSubmit = now - item.LastSubmittedAt.Value;
-            if (sinceLastSubmit >= throttle)
-                return true;
-            if (EndsWithClausePunctuation(item.Text) && sinceLastSubmit >= ClauseTriggerMinInterval)
-                return true;
-            if (item.FirstUnsentChangeAt.HasValue && now - item.FirstUnsentChangeAt.Value >= TranslationMaxWait)
-                return true;
-            return false;
+            var sinceLast = now - item.LastSubmittedAt.Value;
+            return sinceLast >= throttle ||
+                (EndsWithClause(item.Text) && sinceLast >= ClauseTriggerMinInterval) ||
+                (item.FirstUnsentChangeAt.HasValue && now - item.FirstUnsentChangeAt.Value >= TranslationMaxWait);
         }
 
         private static bool HasEnoughInitialContent(string text)
         {
-            if (string.IsNullOrWhiteSpace(text))
-                return false;
-
-            int words = 0;
+            int words = 0, cjk = 0;
             bool inWord = false;
-            int cjkCount = 0;
             foreach (char ch in text)
             {
                 if (Array.IndexOf(ClausePunctuation, ch) >= 0)
                     return true;
-                if (TextUtil.isCJChar(ch))
-                {
-                    cjkCount++;
-                    if (cjkCount >= 4)
-                        return true;
-                }
+                if (TextUtil.isCJChar(ch) && ++cjk >= 4)
+                    return true;
                 if (char.IsWhiteSpace(ch))
-                {
                     inWord = false;
-                }
-                else if (!inWord)
-                {
-                    inWord = true;
-                    words++;
-                    if (words >= 2)
-                        return true;
-                }
+                else if (!inWord && (inWord = true) && ++words >= 2)
+                    return true;
             }
-
             return false;
         }
 
-        private static bool EndsWithClausePunctuation(string text)
+        private static bool EndsWithClause(string text)
         {
-            if (string.IsNullOrWhiteSpace(text))
-                return false;
             string trimmed = text.TrimEnd();
             return trimmed.Length > 0 && Array.IndexOf(ClausePunctuation, trimmed[^1]) >= 0;
         }
 
-        private static string NormalizeNeutralPunctuation(string text)
-        {
-            return text.Trim().TrimEnd(NeutralTrailingPunctuation).Trim();
-        }
+        private static string NormalizeNeutral(string text) => text.Trim().TrimEnd(NeutralTrailingPunctuation).Trim();
 
         private static string BuildContextSignature(IReadOnlyList<TranslationContext> contexts)
         {
             if (contexts.Count == 0)
-                return string.Empty;
-            var builder = new StringBuilder();
-            foreach (var context in contexts)
-            {
-                builder.Append(context.SourceText.Length).Append(':').Append(context.SourceText).Append('|');
-                builder.Append(context.TranslatedText.Length).Append(':').Append(context.TranslatedText).Append('|');
-            }
-            return builder.ToString();
+                return "";
+            var sb = new StringBuilder();
+            foreach (var c in contexts)
+                sb.Append(c.SourceText.Length).Append(':').Append(c.SourceText).Append('|')
+                  .Append(c.TranslatedText.Length).Append(':').Append(c.TranslatedText).Append('|');
+            return sb.ToString();
         }
 
-        private sealed record TrackedSentenceState(long SentenceId, int Revision, string Text, bool IsFinal);
-        private sealed record ActiveRequestState(TranslationRequest Request, DateTimeOffset StartedAt);
-        private sealed record CompletedTranslationState(
-            string NormalizedSource,
-            string TranslatedText,
-            long ConfigurationVersion,
-            string ContextSignature,
-            long ElapsedMilliseconds);
+        private sealed record TrackedSentence(long SentenceId, int Revision, string Text, bool IsFinal);
+        private sealed record ActiveRequest(TranslationRequest Request, DateTimeOffset StartedAt);
+        private sealed record CompletedTranslation(string NormalizedSource, string TranslatedText, long ConfigurationVersion, string ContextSignature, long ElapsedMilliseconds);
 
-        private sealed class PendingCaption
+        private sealed class PendingCaption(long sentenceId, int revision, string text, bool isFinal, DateTimeOffset now)
         {
-            public long SentenceId { get; }
-            public int Revision { get; set; }
-            public string Text { get; set; }
-            public bool IsFinal { get; set; }
-            public DateTimeOffset LastChangedAt { get; set; }
-            public DateTimeOffset? FirstUnsentChangeAt { get; set; }
+            public long SentenceId { get; } = sentenceId;
+            public int Revision { get; set; } = revision;
+            public string Text { get; set; } = text;
+            public bool IsFinal { get; set; } = isFinal;
+            public DateTimeOffset LastChangedAt { get; set; } = now;
+            public DateTimeOffset? FirstUnsentChangeAt { get; set; } = now;
             public DateTimeOffset? LastSubmittedAt { get; set; }
             public int SubmittedRevision { get; set; }
             public bool SubmittedAsFinal { get; set; }
             public bool ContextInvalidated { get; set; }
-
-            public PendingCaption(
-                long sentenceId,
-                int revision,
-                string text,
-                bool isFinal,
-                DateTimeOffset now)
-            {
-                SentenceId = sentenceId;
-                Revision = revision;
-                Text = text;
-                IsFinal = isFinal;
-                LastChangedAt = now;
-                FirstUnsentChangeAt = now;
-            }
         }
     }
 }
