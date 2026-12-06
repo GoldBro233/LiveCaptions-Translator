@@ -3,271 +3,209 @@ using System.Text;
 
 using LiveCaptionsTranslator.apis;
 
-namespace LiveCaptionsTranslator.models
+namespace LiveCaptionsTranslator.models;
+
+public sealed record TranslationTaskUpdate(
+    TranslationRequest Request,
+    TranslationUpdateKind Kind,
+    string Text,
+    string? Error = null,
+    long ElapsedMilliseconds = 0);
+
+public sealed class TranslationTaskQueue
 {
-    public sealed record TranslationTaskUpdate(
-        TranslationRequest Request,
-        TranslationUpdateKind Kind,
-        string Text,
-        string? Error = null,
-        long ElapsedMilliseconds = 0);
+    private readonly object sync = new();
+    private readonly Dictionary<(Guid, long), Work> latest = new();
+    private readonly Dictionary<string, Shared> inFlight = new(StringComparer.Ordinal);
+    private readonly TranslationCache cache;
+    private readonly SemaphoreSlim activeRequests;
+    private readonly Func<TranslationRequest, CancellationToken, IAsyncEnumerable<TranslationUpdate>> translateFunc;
 
-    public sealed class TranslationTaskQueue
+    public event Action<TranslationTaskUpdate>? Updated;
+
+    public TranslationTaskQueue(
+        Func<TranslationRequest, CancellationToken, IAsyncEnumerable<TranslationUpdate>>? translateFunc = null,
+        TranslationCache? cache = null,
+        int maxConcurrency = 2)
     {
-        private readonly object sync = new();
-        private readonly Dictionary<(Guid, long), TranslationWork> latest = new();
-        private readonly Dictionary<string, SharedTranslation> inFlight = new(StringComparer.Ordinal);
-        private readonly TranslationCache cache;
-        private readonly SemaphoreSlim activeRequests;
-        private readonly Func<TranslationRequest, CancellationToken, IAsyncEnumerable<TranslationUpdate>> translateFunc;
+        this.translateFunc = translateFunc ?? TranslateAPI.TranslateAsync;
+        this.cache = cache ?? new TranslationCache();
+        int cap = Math.Max(1, maxConcurrency);
+        activeRequests = new SemaphoreSlim(cap, cap);
+    }
 
-        public event Action<TranslationTaskUpdate>? Updated;
+    public void Enqueue(TranslationRequest req)
+    {
+        Work work;
+        Shared? toStart = null;
+        string? cached = null, streamText = null;
+        long streamMs = 0;
 
-        public TranslationTaskQueue(
-            Func<TranslationRequest, CancellationToken, IAsyncEnumerable<TranslationUpdate>>? translateFunc = null,
-            TranslationCache? cache = null,
-            int maxConcurrency = 2)
+        lock (sync)
         {
-            this.translateFunc = translateFunc ?? TranslateAPI.TranslateAsync;
-            this.cache = cache ?? new TranslationCache();
-            int cap = Math.Max(1, maxConcurrency);
-            activeRequests = new SemaphoreSlim(cap, cap);
-        }
+            var id = (req.SessionId, req.SentenceId);
+            if (latest.TryGetValue(id, out var prev)) CancelWorkLocked(prev);
+            latest[id] = work = new(req);
 
-        public void Enqueue(TranslationRequest request)
-        {
-            TranslationWork work;
-            SharedTranslation? sharedToStart = null;
-            string? cachedText = null, existingStreamText = null;
-            long existingStreamLatency = 0;
-
-            lock (sync)
+            if (cache.TryGet(req.CacheKey, out var value)) cached = value;
+            else if (inFlight.TryGetValue(req.CacheKey, out var shared))
             {
-                var id = (request.SessionId, request.SentenceId);
-                if (latest.TryGetValue(id, out var prev))
-                    CancelWorkLocked(prev);
-
-                work = new TranslationWork(request);
-                latest[id] = work;
-
-                if (cache.TryGet(request.CacheKey, out var value))
+                shared.Subs.Add(work);
+                work.Shared = shared;
+                if (shared.Text.Length > 0)
                 {
-                    cachedText = value;
-                }
-                else if (inFlight.TryGetValue(request.CacheKey, out var shared))
-                {
-                    shared.Subscribers.Add(work);
-                    work.Shared = shared;
-                    if (shared.Text.Length > 0)
-                    {
-                        existingStreamText = shared.Text.ToString();
-                        existingStreamLatency = shared.FirstTokenMs ?? Math.Max(1, shared.Stopwatch.ElapsedMilliseconds);
-                    }
-                }
-                else
-                {
-                    shared = new SharedTranslation(request);
-                    shared.Subscribers.Add(work);
-                    work.Shared = shared;
-                    inFlight[request.CacheKey] = shared;
-                    sharedToStart = shared;
+                    streamText = shared.Text.ToString();
+                    streamMs = shared.FirstTokenMs ?? Math.Max(1, shared.Sw.ElapsedMilliseconds);
                 }
             }
-
-            if (cachedText != null)
-                Publish(work, TranslationUpdateKind.Completed, cachedText, null, 0);
             else
             {
-                if (existingStreamText != null)
-                    Publish(work, TranslationUpdateKind.Text, existingStreamText, null, existingStreamLatency);
-                if (sharedToStart != null)
-                    _ = RunSharedAsync(sharedToStart);
+                shared = new(req);
+                shared.Subs.Add(work);
+                work.Shared = shared;
+                inFlight[req.CacheKey] = toStart = shared;
             }
         }
 
-        public void CancelSentence(Guid sessionId, long sentenceId)
-        {
-            lock (sync)
-            {
-                if (latest.Remove((sessionId, sentenceId), out var work))
-                    CancelWorkLocked(work);
-            }
-        }
+        if (cached != null) { Publish(work, TranslationUpdateKind.Completed, cached, null, 0); return; }
+        if (streamText != null) Publish(work, TranslationUpdateKind.Text, streamText, null, streamMs);
+        if (toStart != null) _ = RunSharedAsync(toStart);
+    }
 
-        public void CancelAll()
+    public void CancelSentence(Guid sessionId, long sentenceId)
+    {
+        lock (sync)
+            if (latest.Remove((sessionId, sentenceId), out var work)) CancelWorkLocked(work);
+    }
+
+    public void CancelAll()
+    {
+        lock (sync)
         {
-            lock (sync)
+            foreach (var w in latest.Values) w.IsCanceled = true;
+            latest.Clear();
+            foreach (var s in inFlight.Values) { s.Subs.Clear(); s.Cancel(); }
+            inFlight.Clear();
+        }
+    }
+
+    private void CancelWorkLocked(Work work)
+    {
+        work.IsCanceled = true;
+        if (work.Shared is not { } s) return;
+        work.Shared = null;
+        s.Subs.Remove(work);
+        if (s.Subs.Count == 0)
+        {
+            if (inFlight.TryGetValue(s.Request.CacheKey, out var cur) && ReferenceEquals(cur, s))
+                inFlight.Remove(s.Request.CacheKey);
+            s.Cancel();
+        }
+    }
+
+    private async Task RunSharedAsync(Shared s)
+    {
+        bool entered = false;
+        try
+        {
+            await activeRequests.WaitAsync(s.Token);
+            entered = true;
+            bool terminal = false;
+
+            await foreach (var u in translateFunc(s.Request, s.Token).WithCancellation(s.Token))
             {
-                foreach (var w in latest.Values)
-                    w.IsCanceled = true;
-                latest.Clear();
-                foreach (var s in inFlight.Values)
+                if (s.Token.IsCancellationRequested) return;
+                if (u.Kind == TranslationUpdateKind.Text)
                 {
-                    s.Subscribers.Clear();
-                    s.Cancel();
+                    long firstMs;
+                    lock (sync) firstMs = s.FirstTokenMs ??= Math.Max(1, s.Sw.ElapsedMilliseconds);
+                    PublishShared(s, TranslationUpdateKind.Text, u.Text, null, firstMs);
                 }
-                inFlight.Clear();
+                else if (u.Kind == TranslationUpdateKind.Completed)
+                {
+                    terminal = true;
+                    string finalText;
+                    lock (sync) { if (u.Text.Length > 0) s.Text.Append(u.Text); finalText = s.Text.ToString(); }
+                    long totalMs = Math.Max(1, s.Sw.ElapsedMilliseconds);
+                    if (string.IsNullOrWhiteSpace(finalText))
+                        PublishShared(s, TranslationUpdateKind.Incomplete, "", "The translation completed without producing any text.", totalMs);
+                    else
+                    {
+                        cache.Set(s.Request.CacheKey, finalText);
+                        PublishShared(s, TranslationUpdateKind.Completed, "", null, totalMs);
+                    }
+                }
+                else if (u.Kind is TranslationUpdateKind.Failed or TranslationUpdateKind.Incomplete)
+                {
+                    terminal = true;
+                    PublishShared(s, u.Kind, "", u.Error, s.Sw.ElapsedMilliseconds);
+                }
+            }
+
+            if (!s.Token.IsCancellationRequested && !terminal)
+                PublishShared(s, TranslationUpdateKind.Incomplete, "", "The translation stream ended before completion.", s.Sw.ElapsedMilliseconds);
+        }
+        catch (OperationCanceledException) when (s.Token.IsCancellationRequested) { }
+        catch (ObjectDisposedException) { }
+        catch (Exception ex)
+        {
+            if (!s.Token.IsCancellationRequested) PublishShared(s, TranslationUpdateKind.Failed, "", ex.Message, s.Sw.ElapsedMilliseconds);
+        }
+        finally
+        {
+            if (entered) activeRequests.Release();
+            lock (sync)
+            {
+                if (inFlight.TryGetValue(s.Request.CacheKey, out var cur) && ReferenceEquals(cur, s))
+                    inFlight.Remove(s.Request.CacheKey);
+                foreach (var sub in s.Subs) if (ReferenceEquals(sub.Shared, s)) sub.Shared = null;
+                s.Subs.Clear();
+                s.DisposeCts();
             }
         }
+    }
 
-        private void CancelWorkLocked(TranslationWork work)
+    private void PublishShared(Shared s, TranslationUpdateKind kind, string delta, string? error, long elapsedMs)
+    {
+        List<Work> subs;
+        string text;
+        lock (sync)
         {
-            work.IsCanceled = true;
-            var shared = work.Shared;
-            if (shared == null)
+            if (s.IsDisposed || s.Token.IsCancellationRequested) return;
+            if (delta.Length > 0) s.Text.Append(delta);
+            text = s.Text.ToString();
+            subs = s.Subs.Where(w => !w.IsCanceled).ToList();
+        }
+        foreach (var w in subs) Publish(w, kind, text, error, elapsedMs);
+    }
+
+    private void Publish(Work w, TranslationUpdateKind kind, string text, string? error, long elapsedMs)
+    {
+        lock (sync)
+            if (w.IsCanceled || !latest.TryGetValue((w.Request.SessionId, w.Request.SentenceId), out var cur) || !ReferenceEquals(cur, w))
                 return;
-            work.Shared = null;
-            shared.Subscribers.Remove(work);
-            if (shared.Subscribers.Count == 0)
-            {
-                if (inFlight.TryGetValue(shared.Request.CacheKey, out var cur) && ReferenceEquals(cur, shared))
-                    inFlight.Remove(shared.Request.CacheKey);
-                shared.Cancel();
-            }
-        }
+        Updated?.Invoke(new(w.Request, kind, text, error, elapsedMs));
+    }
 
-        private async Task RunSharedAsync(SharedTranslation shared)
-        {
-            bool entered = false;
-            var sw = shared.Stopwatch;
-            try
-            {
-                await activeRequests.WaitAsync(shared.Token);
-                entered = true;
-                bool terminal = false;
+    private sealed class Shared(TranslationRequest request)
+    {
+        private readonly CancellationTokenSource cts = new();
+        public TranslationRequest Request { get; } = request;
+        public CancellationToken Token => cts.Token;
+        public List<Work> Subs { get; } = [];
+        public StringBuilder Text { get; } = new();
+        public Stopwatch Sw { get; } = Stopwatch.StartNew();
+        public long? FirstTokenMs { get; set; }
+        public bool IsDisposed { get; private set; }
 
-                await foreach (var update in translateFunc(shared.Request, shared.Token).WithCancellation(shared.Token))
-                {
-                    if (shared.Token.IsCancellationRequested)
-                        return;
+        public void Cancel() { if (!IsDisposed) { try { cts.Cancel(); } catch (ObjectDisposedException) { } } }
+        public void DisposeCts() { if (IsDisposed) return; IsDisposed = true; cts.Dispose(); }
+    }
 
-                    if (update.Kind == TranslationUpdateKind.Text)
-                    {
-                        long firstMs;
-                        lock (sync) firstMs = shared.FirstTokenMs ??= Math.Max(1, sw.ElapsedMilliseconds);
-                        PublishShared(shared, TranslationUpdateKind.Text, update.Text, null, firstMs);
-                    }
-                    else if (update.Kind == TranslationUpdateKind.Completed)
-                    {
-                        terminal = true;
-                        string finalText;
-                        lock (sync)
-                        {
-                            if (update.Text.Length > 0)
-                                shared.Text.Append(update.Text);
-                            finalText = shared.Text.ToString();
-                        }
-                        long totalMs = Math.Max(1, sw.ElapsedMilliseconds);
-                        if (string.IsNullOrWhiteSpace(finalText))
-                            PublishShared(shared, TranslationUpdateKind.Incomplete, "", "The translation completed without producing any text.", totalMs);
-                        else
-                        {
-                            cache.Set(shared.Request.CacheKey, finalText);
-                            PublishShared(shared, TranslationUpdateKind.Completed, "", null, totalMs);
-                        }
-                    }
-                    else if (update.Kind is TranslationUpdateKind.Failed or TranslationUpdateKind.Incomplete)
-                    {
-                        terminal = true;
-                        PublishShared(shared, update.Kind, "", update.Error, sw.ElapsedMilliseconds);
-                    }
-                }
-
-                if (!shared.Token.IsCancellationRequested && !terminal)
-                    PublishShared(shared, TranslationUpdateKind.Incomplete, "", "The translation stream ended before completion.", sw.ElapsedMilliseconds);
-            }
-            catch (OperationCanceledException) when (shared.Token.IsCancellationRequested) { }
-            catch (ObjectDisposedException) { }
-            catch (Exception ex)
-            {
-                if (!shared.Token.IsCancellationRequested)
-                    PublishShared(shared, TranslationUpdateKind.Failed, "", ex.Message, sw.ElapsedMilliseconds);
-            }
-            finally
-            {
-                if (entered)
-                    activeRequests.Release();
-                CleanupShared(shared);
-            }
-        }
-
-        private void CleanupShared(SharedTranslation shared)
-        {
-            lock (sync)
-            {
-                if (inFlight.TryGetValue(shared.Request.CacheKey, out var cur) && ReferenceEquals(cur, shared))
-                    inFlight.Remove(shared.Request.CacheKey);
-                foreach (var sub in shared.Subscribers)
-                {
-                    if (ReferenceEquals(sub.Shared, shared))
-                        sub.Shared = null;
-                }
-                shared.Subscribers.Clear();
-                shared.DisposeCancellation();
-            }
-        }
-
-        private void PublishShared(SharedTranslation shared, TranslationUpdateKind kind, string delta, string? error, long elapsedMs)
-        {
-            List<TranslationWork> subscribers;
-            string snapshotText;
-            lock (sync)
-            {
-                if (shared.IsDisposed || shared.Token.IsCancellationRequested)
-                    return;
-                if (delta.Length > 0)
-                    shared.Text.Append(delta);
-                snapshotText = shared.Text.ToString();
-                subscribers = shared.Subscribers.Where(w => !w.IsCanceled).ToList();
-            }
-            foreach (var work in subscribers)
-                Publish(work, kind, snapshotText, error, elapsedMs);
-        }
-
-        private void Publish(TranslationWork work, TranslationUpdateKind kind, string text, string? error, long elapsedMs)
-        {
-            lock (sync)
-            {
-                if (work.IsCanceled || !latest.TryGetValue((work.Request.SessionId, work.Request.SentenceId), out var cur) || !ReferenceEquals(cur, work))
-                    return;
-            }
-            Updated?.Invoke(new TranslationTaskUpdate(work.Request, kind, text, error, elapsedMs));
-        }
-
-        private sealed class SharedTranslation(TranslationRequest request)
-        {
-            private readonly CancellationTokenSource cts = new();
-            public TranslationRequest Request { get; } = request;
-            public CancellationToken Token => cts.Token;
-            public List<TranslationWork> Subscribers { get; } = [];
-            public StringBuilder Text { get; } = new();
-            public Stopwatch Stopwatch { get; } = Stopwatch.StartNew();
-            public long? FirstTokenMs { get; set; }
-            public bool IsDisposed { get; private set; }
-
-            public void Cancel()
-            {
-                if (!IsDisposed)
-                {
-                    try { cts.Cancel(); }
-                    catch (ObjectDisposedException) { }
-                }
-            }
-
-            public void DisposeCancellation()
-            {
-                if (IsDisposed)
-                    return;
-                IsDisposed = true;
-                cts.Dispose();
-            }
-        }
-
-        private sealed class TranslationWork(TranslationRequest request)
-        {
-            public TranslationRequest Request { get; } = request;
-            public SharedTranslation? Shared { get; set; }
-            public bool IsCanceled { get; set; }
-        }
+    private sealed class Work(TranslationRequest request)
+    {
+        public TranslationRequest Request { get; } = request;
+        public Shared? Shared { get; set; }
+        public bool IsCanceled { get; set; }
     }
 }
