@@ -170,37 +170,24 @@ internal sealed class TranslationScheduler
                 }
                 while (activeRequests.Count < MaxConcurrentSentencesWithoutContext)
                 {
-                    PendingCaption? next = null;
-                    if (currentSentenceId is { } cur)
-                    {
-                        for (int i = 0; i < readyBuffer.Count; i++)
-                        {
-                            var cand = readyBuffer[i];
-                            if (cand.SentenceId == cur && !activeRequests.ContainsKey(cand.SentenceId) && NeedsSubmission(cand))
-                            {
-                                next = cand;
-                                break;
-                            }
-                        }
-                    }
-                    if (next == null)
-                    {
-                        for (int i = 0; i < readyBuffer.Count; i++)
-                        {
-                            var cand = readyBuffer[i];
-                            if (!activeRequests.ContainsKey(cand.SentenceId) && NeedsSubmission(cand))
-                            {
-                                next = cand;
-                                break;
-                            }
-                        }
-                    }
+                    var next = FindNextCandidate(currentSentenceId) ?? FindNextCandidate(null);
                     if (next == null) break;
                     DispatchLocked(next, now, contextProvider, settingsProvider, toStart, reused);
                 }
             }
             return cancels.Count == 0 && toStart.Count == 0 && reused.Count == 0 ? EmptyWork : new(cancels, toStart, reused);
         }
+    }
+
+    private PendingCaption? FindNextCandidate(long? requiredId)
+    {
+        for (int i = 0; i < readyBuffer.Count; i++)
+        {
+            var c = readyBuffer[i];
+            if ((requiredId == null || c.SentenceId == requiredId.Value) && !activeRequests.ContainsKey(c.SentenceId) && NeedsSubmission(c))
+                return c;
+        }
+        return null;
     }
 
     public bool IsActiveSession(TranslationRequest req) { lock (stateLock) return req.SessionId == sessionId; }

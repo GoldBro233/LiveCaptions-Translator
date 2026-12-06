@@ -19,7 +19,7 @@ public static class SQLiteHistoryLogger
     private static SqliteConnection? sharedConnection;
     private static readonly object connLock = new();
     private static readonly SemaphoreSlim dbLock = new(1, 1);
-    private static readonly Dictionary<(Guid SessionId, long SentenceId), long> rowIdCache = new();
+    private static readonly Dictionary<(Guid, long), long> rowIdCache = new();
     private static SqliteCommand? selectIdCmd, insertCmd, updateCmd, countAllCmd, pageAllCmd;
 
     static SQLiteHistoryLogger() => InitializeDatabase();
@@ -45,11 +45,8 @@ public static class SQLiteHistoryLogger
 
     private static void DisposeCommands()
     {
-        selectIdCmd?.Dispose(); selectIdCmd = null;
-        insertCmd?.Dispose(); insertCmd = null;
-        updateCmd?.Dispose(); updateCmd = null;
-        countAllCmd?.Dispose(); countAllCmd = null;
-        pageAllCmd?.Dispose(); pageAllCmd = null;
+        foreach (var c in new[] { selectIdCmd, insertCmd, updateCmd, countAllCmd, pageAllCmd }) c?.Dispose();
+        selectIdCmd = insertCmd = updateCmd = countAllCmd = pageAllCmd = null;
     }
 
     private static void InitializeDatabase()
@@ -62,61 +59,41 @@ public static class SQLiteHistoryLogger
 
         foreach (var (name, type) in new[] { ("SessionId", "TEXT"), ("SentenceId", "INTEGER"), ("Revision", "INTEGER") })
         {
-            try
-            {
-                using var alter = new SqliteCommand($"ALTER TABLE TranslationHistory ADD COLUMN {name} {type};", conn);
-                alter.ExecuteNonQuery();
-            }
+            try { using var a = new SqliteCommand($"ALTER TABLE TranslationHistory ADD COLUMN {name} {type};", conn); a.ExecuteNonQuery(); }
             catch (SqliteException ex) when (ex.Message.Contains("duplicate column name", StringComparison.OrdinalIgnoreCase)) { }
         }
-
-        using (var idx = new SqliteCommand(
-            "CREATE INDEX IF NOT EXISTS idx_history_session_sentence ON TranslationHistory(SessionId, SentenceId);", conn))
+        using (var idx = new SqliteCommand("CREATE INDEX IF NOT EXISTS idx_history_session_sentence ON TranslationHistory(SessionId, SentenceId);", conn))
             idx.ExecuteNonQuery();
-
         PrepareCommands(conn);
+    }
+
+    private static SqliteCommand MakePrepared(SqliteConnection conn, string sql, params (string Name, SqliteType Type)[] ps)
+    {
+        var cmd = new SqliteCommand(sql, conn);
+        foreach (var (n, t) in ps) cmd.Parameters.Add(n, t);
+        cmd.Prepare();
+        return cmd;
     }
 
     private static void PrepareCommands(SqliteConnection conn)
     {
         DisposeCommands();
-        selectIdCmd = new SqliteCommand("SELECT Id FROM TranslationHistory WHERE SessionId=@SessionId AND SentenceId=@SentenceId LIMIT 1", conn);
-        selectIdCmd.Parameters.Add("@SessionId", SqliteType.Text);
-        selectIdCmd.Parameters.Add("@SentenceId", SqliteType.Integer);
-        selectIdCmd.Prepare();
-
-        insertCmd = new SqliteCommand(
-            "INSERT INTO TranslationHistory (Timestamp, SourceText, TranslatedText, TargetLanguage, ApiUsed, SessionId, SentenceId, Revision) " +
-            "VALUES (@Timestamp, @SourceText, @TranslatedText, @TargetLanguage, @ApiUsed, @SessionId, @SentenceId, @Revision); SELECT last_insert_rowid();", conn);
-        AddUpsertParams(insertCmd);
-        insertCmd.Prepare();
-
-        updateCmd = new SqliteCommand(
-            "UPDATE TranslationHistory SET Timestamp=@Timestamp, SourceText=@SourceText, TranslatedText=@TranslatedText, " +
-            "TargetLanguage=@TargetLanguage, ApiUsed=@ApiUsed, Revision=@Revision WHERE Id=@Id", conn);
-        AddUpsertParams(updateCmd);
-        updateCmd.Parameters.Add("@Id", SqliteType.Integer);
-        updateCmd.Prepare();
-
-        countAllCmd = new SqliteCommand("SELECT COUNT(*) FROM TranslationHistory", conn);
-        countAllCmd.Prepare();
-
-        pageAllCmd = new SqliteCommand($"{SelectCols} ORDER BY Id DESC LIMIT @MaxRow OFFSET @Offset", conn);
-        pageAllCmd.Parameters.Add("@MaxRow", SqliteType.Integer);
-        pageAllCmd.Parameters.Add("@Offset", SqliteType.Integer);
-        pageAllCmd.Prepare();
-    }
-
-    private static void AddUpsertParams(SqliteCommand cmd)
-    {
-        cmd.Parameters.Add("@Timestamp", SqliteType.Integer);
-        cmd.Parameters.Add("@SourceText", SqliteType.Text);
-        cmd.Parameters.Add("@TranslatedText", SqliteType.Text);
-        cmd.Parameters.Add("@TargetLanguage", SqliteType.Text);
-        cmd.Parameters.Add("@ApiUsed", SqliteType.Text);
-        cmd.Parameters.Add("@SessionId", SqliteType.Text);
-        cmd.Parameters.Add("@SentenceId", SqliteType.Integer);
-        cmd.Parameters.Add("@Revision", SqliteType.Integer);
+        (string, SqliteType)[] upsertPs = [
+            ("@Timestamp", SqliteType.Integer), ("@SourceText", SqliteType.Text), ("@TranslatedText", SqliteType.Text),
+            ("@TargetLanguage", SqliteType.Text), ("@ApiUsed", SqliteType.Text), ("@SessionId", SqliteType.Text),
+            ("@SentenceId", SqliteType.Integer), ("@Revision", SqliteType.Integer)
+        ];
+        selectIdCmd = MakePrepared(conn, "SELECT Id FROM TranslationHistory WHERE SessionId=@SessionId AND SentenceId=@SentenceId LIMIT 1",
+            ("@SessionId", SqliteType.Text), ("@SentenceId", SqliteType.Integer));
+        insertCmd = MakePrepared(conn,
+            "INSERT INTO TranslationHistory (Timestamp, SourceText, TranslatedText, TargetLanguage, ApiUsed, SessionId, SentenceId, Revision) VALUES (@Timestamp, @SourceText, @TranslatedText, @TargetLanguage, @ApiUsed, @SessionId, @SentenceId, @Revision); SELECT last_insert_rowid();",
+            upsertPs);
+        updateCmd = MakePrepared(conn,
+            "UPDATE TranslationHistory SET Timestamp=@Timestamp, SourceText=@SourceText, TranslatedText=@TranslatedText, TargetLanguage=@TargetLanguage, ApiUsed=@ApiUsed, Revision=@Revision WHERE Id=@Id",
+            [.. upsertPs, ("@Id", SqliteType.Integer)]);
+        countAllCmd = MakePrepared(conn, "SELECT COUNT(*) FROM TranslationHistory");
+        pageAllCmd = MakePrepared(conn, $"{SelectCols} ORDER BY Id DESC LIMIT @MaxRow OFFSET @Offset",
+            ("@MaxRow", SqliteType.Integer), ("@Offset", SqliteType.Integer));
     }
 
     private static SqliteConnection GetConnection()
@@ -151,12 +128,12 @@ public static class SQLiteHistoryLogger
         {
             var key = (req.SessionId, req.SentenceId);
             long? existingId = rowIdCache.TryGetValue(key, out long cachedId) ? cachedId : null;
+            string sidStr = req.SessionId.ToString();
             if (!existingId.HasValue)
             {
-                selectIdCmd!.Parameters["@SessionId"].Value = req.SessionId.ToString();
+                selectIdCmd!.Parameters["@SessionId"].Value = sidStr;
                 selectIdCmd.Parameters["@SentenceId"].Value = req.SentenceId;
-                if (await selectIdCmd.ExecuteScalarAsync(token) is long found)
-                    existingId = rowIdCache[key] = found;
+                if (await selectIdCmd.ExecuteScalarAsync(token) is long found) existingId = rowIdCache[key] = found;
             }
 
             var now = DateTimeOffset.UtcNow;
@@ -166,16 +143,15 @@ public static class SQLiteHistoryLogger
             cmd.Parameters["@TranslatedText"].Value = translatedText;
             cmd.Parameters["@TargetLanguage"].Value = req.Settings.TargetLanguage;
             cmd.Parameters["@ApiUsed"].Value = req.Settings.ApiName;
-            cmd.Parameters["@SessionId"].Value = req.SessionId.ToString();
+            cmd.Parameters["@SessionId"].Value = sidStr;
             cmd.Parameters["@SentenceId"].Value = req.SentenceId;
             cmd.Parameters["@Revision"].Value = req.Revision;
 
             long id;
             if (existingId.HasValue)
             {
-                cmd.Parameters["@Id"].Value = existingId.Value;
+                cmd.Parameters["@Id"].Value = id = existingId.Value;
                 await cmd.ExecuteNonQueryAsync(token);
-                id = existingId.Value;
             }
             else
             {
@@ -183,7 +159,6 @@ public static class SQLiteHistoryLogger
                 if (rowIdCache.Count > 512) rowIdCache.Clear();
                 rowIdCache[key] = id;
             }
-
             return CreateEntry(id, req.SessionId, req.SentenceId, req.Revision, req.Text, translatedText, req.Settings.TargetLanguage, req.Settings.ApiName, now);
         }, token);
 

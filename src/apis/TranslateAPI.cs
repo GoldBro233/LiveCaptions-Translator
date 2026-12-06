@@ -154,8 +154,7 @@ public static class TranslateAPI
         var sb = new StringBuilder();
         foreach (var item in output.EnumerateArray())
         {
-            if (Str(item, "type") != "message" || Prop(item, "content") is not { ValueKind: JsonValueKind.Array } content)
-                continue;
+            if (Str(item, "type") != "message" || Prop(item, "content") is not { ValueKind: JsonValueKind.Array } content) continue;
             foreach (var c in content.EnumerateArray())
                 if (Str(c, "type") == "output_text" && Str(c, "text") is { } t) sb.Append(t);
         }
@@ -173,66 +172,57 @@ public static class TranslateAPI
         if (data.SequenceEqual("[DONE]"u8)) return new(Completed: true);
         try
         {
-            var reader = new Utf8JsonReader(data);
-            if (!reader.Read() || reader.TokenType != JsonTokenType.StartObject)
+            var r = new Utf8JsonReader(data);
+            if (!r.Read() || r.TokenType != JsonTokenType.StartObject)
                 return new(Terminal: Failed("Invalid OpenAI Chat Completions event."));
 
             bool sawChoices = false;
             string delta = "";
             string? finish = null;
 
-            while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+            while (r.Read() && r.TokenType != JsonTokenType.EndObject)
             {
-                if (reader.TokenType != JsonTokenType.PropertyName) continue;
-                if (reader.ValueTextEquals("error"u8))
+                if (r.TokenType != JsonTokenType.PropertyName) continue;
+                if (r.ValueTextEquals("error"u8))
                 {
-                    reader.Read();
-                    if (reader.TokenType != JsonTokenType.Null)
+                    r.Read();
+                    if (r.TokenType != JsonTokenType.Null)
                     {
                         using var doc = JsonDocument.Parse(data.ToArray());
                         return new(Terminal: Failed($"OpenAI Chat Completions error: {FormatError(doc.RootElement.GetProperty("error"))}"));
                     }
                 }
-                else if (reader.ValueTextEquals("choices"u8))
+                else if (r.ValueTextEquals("choices"u8))
                 {
-                    reader.Read();
-                    if (reader.TokenType != JsonTokenType.StartArray)
-                        return new(Terminal: Failed("OpenAI Chat Completions event is missing choices."));
+                    r.Read();
+                    if (r.TokenType != JsonTokenType.StartArray) return new(Terminal: Failed("OpenAI Chat Completions event is missing choices."));
                     sawChoices = true;
-                    if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
+                    if (r.Read() && r.TokenType == JsonTokenType.StartObject)
                     {
-                        while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                        while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                         {
-                            if (reader.TokenType != JsonTokenType.PropertyName) continue;
-                            if (reader.ValueTextEquals("finish_reason"u8))
+                            if (r.TokenType != JsonTokenType.PropertyName) continue;
+                            if (r.ValueTextEquals("finish_reason"u8)) { r.Read(); if (r.TokenType == JsonTokenType.String) finish = r.GetString(); }
+                            else if (r.ValueTextEquals("delta"u8))
                             {
-                                reader.Read();
-                                if (reader.TokenType == JsonTokenType.String) finish = reader.GetString();
-                            }
-                            else if (reader.ValueTextEquals("delta"u8))
-                            {
-                                reader.Read();
-                                if (reader.TokenType == JsonTokenType.StartObject)
+                                r.Read();
+                                if (r.TokenType == JsonTokenType.StartObject)
                                 {
-                                    while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                                    while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                                     {
-                                        if (reader.TokenType != JsonTokenType.PropertyName) continue;
-                                        if (reader.ValueTextEquals("content"u8))
-                                        {
-                                            reader.Read();
-                                            if (reader.TokenType == JsonTokenType.String) delta = reader.GetString() ?? "";
-                                        }
-                                        else { reader.Read(); reader.Skip(); }
+                                        if (r.TokenType != JsonTokenType.PropertyName) continue;
+                                        if (r.ValueTextEquals("content"u8)) { r.Read(); if (r.TokenType == JsonTokenType.String) delta = r.GetString() ?? ""; }
+                                        else { r.Read(); r.Skip(); }
                                     }
                                 }
-                                else reader.Skip();
+                                else r.Skip();
                             }
-                            else { reader.Read(); reader.Skip(); }
+                            else { r.Read(); r.Skip(); }
                         }
-                        while (reader.Read() && reader.TokenType != JsonTokenType.EndArray) reader.Skip();
+                        while (r.Read() && r.TokenType != JsonTokenType.EndArray) r.Skip();
                     }
                 }
-                else { reader.Read(); reader.Skip(); }
+                else { r.Read(); r.Skip(); }
             }
 
             if (!sawChoices) return new(Terminal: Failed("OpenAI Chat Completions event is missing choices."));
@@ -240,48 +230,33 @@ public static class TranslateAPI
                 ? new(delta, Terminal: Incomplete($"OpenAI Chat Completions output was truncated (finish_reason: {finish})."), FlushBeforeTerminal: true)
                 : new(delta, Completed: finish != null);
         }
-        catch (JsonException ex)
-        {
-            return new(Terminal: Failed($"Invalid OpenAI Chat Completions event: {ex.Message}"));
-        }
+        catch (JsonException ex) { return new(Terminal: Failed($"Invalid OpenAI Chat Completions event: {ex.Message}")); }
     }
 
     private static StreamStep HandleResponsesEventUtf8(ReadOnlySpan<byte> ev, ReadOnlySpan<byte> data)
     {
-        bool isDeltaEvent = ev.SequenceEqual("response.output_text.delta"u8);
-        if (isDeltaEvent || ev.IsEmpty)
+        bool isDelta = ev.SequenceEqual("response.output_text.delta"u8);
+        if (isDelta || ev.IsEmpty)
         {
             try
             {
-                var reader = new Utf8JsonReader(data);
-                if (reader.Read() && reader.TokenType == JsonTokenType.StartObject)
+                var r = new Utf8JsonReader(data);
+                if (r.Read() && r.TokenType == JsonTokenType.StartObject)
                 {
-                    string? delta = null;
-                    string? jsonType = null;
-                    while (reader.Read() && reader.TokenType != JsonTokenType.EndObject)
+                    string? delta = null, jsonType = null;
+                    while (r.Read() && r.TokenType != JsonTokenType.EndObject)
                     {
-                        if (reader.TokenType != JsonTokenType.PropertyName) continue;
-                        if (reader.ValueTextEquals("delta"u8))
-                        {
-                            reader.Read();
-                            if (reader.TokenType == JsonTokenType.String) delta = reader.GetString() ?? "";
-                        }
-                        else if (ev.IsEmpty && reader.ValueTextEquals("type"u8))
-                        {
-                            reader.Read();
-                            if (reader.TokenType == JsonTokenType.String) jsonType = reader.GetString();
-                        }
-                        else { reader.Read(); reader.Skip(); }
+                        if (r.TokenType != JsonTokenType.PropertyName) continue;
+                        if (r.ValueTextEquals("delta"u8)) { r.Read(); if (r.TokenType == JsonTokenType.String) delta = r.GetString() ?? ""; }
+                        else if (ev.IsEmpty && r.ValueTextEquals("type"u8)) { r.Read(); if (r.TokenType == JsonTokenType.String) jsonType = r.GetString(); }
+                        else { r.Read(); r.Skip(); }
                     }
-                    if (isDeltaEvent || jsonType == "response.output_text.delta")
+                    if (isDelta || jsonType == "response.output_text.delta")
                         return delta != null ? new(delta) : new(Terminal: Failed("OpenAI Responses delta is missing text."));
                     if (jsonType != null) ev = Encoding.UTF8.GetBytes(jsonType);
                 }
             }
-            catch (JsonException)
-            {
-                if (isDeltaEvent) return new(Terminal: Failed("OpenAI Responses delta is missing text."));
-            }
+            catch (JsonException) { if (isDelta) return new(Terminal: Failed("OpenAI Responses delta is missing text.")); }
         }
 
         if (ev.SequenceEqual("response.completed"u8) || ev.SequenceEqual("response.incomplete"u8))
@@ -311,10 +286,8 @@ public static class TranslateAPI
     {
         bool completed = false;
         var filter = new ReasoningTextFilter();
-        byte[] readBuf = ArrayPool<byte>.Shared.Rent(4096);
-        byte[] lineBuf = ArrayPool<byte>.Shared.Rent(1024);
-        byte[] dataBuf = ArrayPool<byte>.Shared.Rent(1024);
-        byte[] evBuf = ArrayPool<byte>.Shared.Rent(128);
+        byte[] readBuf = ArrayPool<byte>.Shared.Rent(4096), lineBuf = ArrayPool<byte>.Shared.Rent(1024);
+        byte[] dataBuf = ArrayPool<byte>.Shared.Rent(1024), evBuf = ArrayPool<byte>.Shared.Rent(128);
         int lineLen = 0, dataLen = 0, evLen = 0;
 
         using var timeout = CancellationTokenSource.CreateLinkedTokenSource(token);
@@ -325,14 +298,14 @@ public static class TranslateAPI
                 int bytesRead;
                 try
                 {
-                    var readTask = stream.ReadAsync(readBuf.AsMemory(), timeout.Token);
-                    if (!readTask.IsCompleted)
+                    var rt = stream.ReadAsync(readBuf.AsMemory(), timeout.Token);
+                    if (!rt.IsCompleted)
                     {
                         timeout.CancelAfter(TimeSpan.FromSeconds(ReadTimeoutSec));
-                        bytesRead = await readTask.ConfigureAwait(false);
+                        bytesRead = await rt.ConfigureAwait(false);
                         timeout.CancelAfter(Timeout.InfiniteTimeSpan);
                     }
-                    else bytesRead = readTask.Result;
+                    else bytesRead = rt.Result;
                 }
                 catch (OperationCanceledException) when (!token.IsCancellationRequested)
                 {
@@ -344,36 +317,46 @@ public static class TranslateAPI
                 {
                     int nl = Array.IndexOf(readBuf, (byte)'\n', offset, bytesRead - offset);
                     int segLen = nl >= 0 ? nl - offset : bytesRead - offset;
-                    EnsureCapacity(ref lineBuf, lineLen + segLen);
-                    Buffer.BlockCopy(readBuf, offset, lineBuf, lineLen, segLen);
-                    lineLen += segLen;
-                    if (nl < 0) break;
-
-                    offset = nl + 1;
-                    int trimmedLen = lineLen > 0 && lineBuf[lineLen - 1] == (byte)'\r' ? lineLen - 1 : lineLen;
-                    lineLen = 0;
-
-                    if (trimmedLen == 0)
+                    if (nl < 0)
                     {
-                        if (dataLen > 0)
+                        EnsureCapacity(ref lineBuf, lineLen + segLen);
+                        Buffer.BlockCopy(readBuf, offset, lineBuf, lineLen, segLen);
+                        lineLen += segLen;
+                        break;
+                    }
+
+                    byte[] src = lineLen == 0 ? readBuf : lineBuf;
+                    int srcOff = lineLen == 0 ? offset : 0;
+                    int srcLen = lineLen + segLen;
+                    if (lineLen > 0)
+                    {
+                        EnsureCapacity(ref lineBuf, srcLen);
+                        Buffer.BlockCopy(readBuf, offset, lineBuf, lineLen, segLen);
+                        src = lineBuf;
+                        lineLen = 0;
+                    }
+                    offset = nl + 1;
+                    if (srcLen > 0 && src[srcOff + srcLen - 1] == (byte)'\r') srcLen--;
+
+                    if (srcLen == 0)
+                    {
+                        if (dataLen == 0) continue;
+                        if (dataBuf[dataLen - 1] == (byte)'\n') dataLen--;
+                        var step = handle(evBuf.AsSpan(0, evLen), dataBuf.AsSpan(0, dataLen));
+                        dataLen = evLen = 0;
+                        if (!string.IsNullOrEmpty(step.Delta) && filter.Append(step.Delta) is { Length: > 0 } vis)
+                            yield return new TranslationUpdate(TranslationUpdateKind.Text, vis);
+                        if (step.Terminal != null)
                         {
-                            if (dataBuf[dataLen - 1] == (byte)'\n') dataLen--;
-                            var step = handle(evBuf.AsSpan(0, evLen), dataBuf.AsSpan(0, dataLen));
-                            dataLen = evLen = 0;
-                            if (!string.IsNullOrEmpty(step.Delta) && filter.Append(step.Delta) is { Length: > 0 } vis)
-                                yield return new TranslationUpdate(TranslationUpdateKind.Text, vis);
-                            if (step.Terminal != null)
-                            {
-                                if (step.FlushBeforeTerminal && filter.Flush() is { Length: > 0 } tail)
-                                    yield return new TranslationUpdate(TranslationUpdateKind.Text, tail);
-                                yield return step.Terminal;
-                                yield break;
-                            }
-                            if (step.Completed) completed = true;
+                            if (step.FlushBeforeTerminal && filter.Flush() is { Length: > 0 } tail)
+                                yield return new TranslationUpdate(TranslationUpdateKind.Text, tail);
+                            yield return step.Terminal;
+                            yield break;
                         }
+                        if (step.Completed) completed = true;
                         continue;
                     }
-                    ProcessSseLine(lineBuf.AsSpan(0, trimmedLen), ref evBuf, ref evLen, ref dataBuf, ref dataLen);
+                    ProcessSseLine(src.AsSpan(srcOff, srcLen), ref evBuf, ref evLen, ref dataBuf, ref dataLen);
                 }
 
                 if (bytesRead == 0)
@@ -430,19 +413,15 @@ public static class TranslateAPI
         }
         else if (line.StartsWith("event:"u8))
         {
-            var payload = TrimAsciiWhitespace(line[6..]);
+            var payload = line[6..];
+            int s = 0, e = payload.Length;
+            while (s < e && payload[s] <= (byte)' ') s++;
+            while (e > s && payload[e - 1] <= (byte)' ') e--;
+            payload = payload[s..e];
             EnsureCapacity(ref evBuf, payload.Length);
             payload.CopyTo(evBuf);
             evLen = payload.Length;
         }
-    }
-
-    private static ReadOnlySpan<byte> TrimAsciiWhitespace(ReadOnlySpan<byte> span)
-    {
-        int s = 0, e = span.Length;
-        while (s < e && span[s] <= (byte)' ') s++;
-        while (e > s && span[e - 1] <= (byte)' ') e--;
-        return span[s..e];
     }
 
     private static void EnsureCapacity(ref byte[] buf, int needed)
@@ -617,19 +596,13 @@ public static class TranslateAPI
     private static async Task<TranslationUpdate> HttpErrorAsync(HttpResponseMessage resp, CancellationToken ct) =>
         Failed($"HTTP {(int)resp.StatusCode} ({resp.StatusCode}): {await ReadBodyAsync(resp.Content, ct)}");
 
-    private static JsonDocument? TryParseJson(ReadOnlySpan<byte> utf8)
-    {
-        try { return JsonDocument.Parse(utf8.ToArray()); }
-        catch (JsonException) { return null; }
-    }
-
+    private static JsonDocument? TryParseJson(ReadOnlySpan<byte> utf8) { try { return JsonDocument.Parse(utf8.ToArray()); } catch (JsonException) { return null; } }
     private static JsonElement? Prop(JsonElement el, string name) =>
         el.ValueKind == JsonValueKind.Object && el.TryGetProperty(name, out var v) && v.ValueKind is not (JsonValueKind.Null or JsonValueKind.Undefined) ? v : null;
     private static string? Str(JsonElement el, string name) =>
         Prop(el, name) is { ValueKind: JsonValueKind.String } v ? v.GetString() ?? "" : null;
     private static JsonElement? FirstItem(JsonElement el, string name) =>
         Prop(el, name) is { ValueKind: JsonValueKind.Array } a && a.GetArrayLength() > 0 ? a[0] : null;
-
     private static string? GetResponseStatus(JsonElement root) =>
         (Prop(root, "response") is { } resp ? Str(resp, "status") : null) ?? Str(root, "status");
     private static string? GetIncompleteReason(JsonElement root) =>
@@ -665,7 +638,9 @@ public static class TranslateAPI
                     inReasoning = !inReasoning;
                     continue;
                 }
-                int keep = PrefixLen(pending, tag);
+                int keep = 0;
+                for (int len = Math.Min(pending.Length, tag.Length - 1); len > 0; len--)
+                    if (pending.EndsWith(tag[..len], StringComparison.Ordinal)) { keep = len; break; }
                 if (!inReasoning && keep < pending.Length) visible.Append(pending[..(pending.Length - keep)]);
                 pending = keep == 0 ? "" : pending[^keep..];
                 break;
@@ -673,19 +648,7 @@ public static class TranslateAPI
             return visible.ToString();
         }
 
-        public string Flush()
-        {
-            string v = inReasoning ? "" : pending;
-            pending = "";
-            return v;
-        }
-
-        private static int PrefixLen(string value, string tag)
-        {
-            for (int len = Math.Min(value.Length, tag.Length - 1); len > 0; len--)
-                if (value.EndsWith(tag[..len], StringComparison.Ordinal)) return len;
-            return 0;
-        }
+        public string Flush() { string v = inReasoning ? "" : pending; pending = ""; return v; }
     }
 
     private readonly record struct StreamStep(string Delta = "", bool Completed = false, TranslationUpdate? Terminal = null, bool FlushBeforeTerminal = false);
