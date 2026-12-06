@@ -1,4 +1,5 @@
-﻿using System.Text.RegularExpressions;
+﻿using System.Globalization;
+using System.Text.RegularExpressions;
 using System.Windows;
 
 using LiveCaptionsTranslator.models;
@@ -11,22 +12,14 @@ namespace LiveCaptionsTranslator.utils
         {
             if (window == null || setting == null)
                 return Rect.Empty;
-            string windowName = window.GetType().Name;
-            setting.WindowBounds[windowName] = Regex.Replace(
-                window.RestoreBounds.ToString(System.Globalization.CultureInfo.InvariantCulture),
-                @"(\d+\.\d{1})\d+", "$1");
+            setting.WindowBounds[window.GetType().Name] = Regex.Replace(
+                window.RestoreBounds.ToString(CultureInfo.InvariantCulture), @"(\d+\.\d{1})\d+", "$1");
             setting.Save();
             return window.RestoreBounds;
         }
 
-        public static Rect LoadState(Window? window, Setting? setting)
-        {
-            if (window == null || setting == null)
-                return Rect.Empty;
-            string windowName = window.GetType().Name;
-            Rect bound = Rect.Parse(setting.WindowBounds[windowName]);
-            return bound;
-        }
+        public static Rect LoadState(Window? window, Setting? setting) =>
+            window == null || setting == null ? Rect.Empty : Rect.Parse(setting.WindowBounds[window.GetType().Name]);
 
         public static void RestoreState(Window? window, Rect bound)
         {
@@ -34,8 +27,6 @@ namespace LiveCaptionsTranslator.utils
                 return;
             window.Top = bound.Top;
             window.Left = bound.Left;
-
-            // Restore the size only for a manually sized
             if (window.SizeToContent == SizeToContent.Manual)
             {
                 window.Width = bound.Width;

@@ -6,22 +6,20 @@ namespace LiveCaptionsTranslator.utils
     {
         public static readonly char[] PUNC_EOS = ".?!。？！".ToCharArray();
         public static readonly char[] PUNC_COMMA = ",，、—\n".ToCharArray();
+        private static readonly char[] PUNC_ALL = [.. PUNC_EOS, .. PUNC_COMMA];
 
-        public const int SHORT_THRESHOLD = 10;
         public const int MEDIUM_THRESHOLD = 40;
-        public const int LONG_THRESHOLD = 160;
         public const int VERYLONG_THRESHOLD = 220;
-
         public const double SIM_THRESHOLD = 0.6;
 
         public static string ShortenDisplaySentence(string text, int maxByteLength)
         {
             while (Encoding.UTF8.GetByteCount(text) >= maxByteLength)
             {
-                int puncIndex = text.IndexOfAny(PUNC_EOS.Concat(PUNC_COMMA).ToArray());
-                if (puncIndex < 0 || puncIndex + 1 >= text.Length)
+                int idx = text.IndexOfAny(PUNC_ALL);
+                if (idx < 0 || idx + 1 >= text.Length)
                     break;
-                text = text.Substring(puncIndex + 1);
+                text = text[(idx + 1)..];
             }
             return text;
         }
@@ -34,81 +32,51 @@ namespace LiveCaptionsTranslator.utils
                 splits[i] = splits[i].Trim();
                 if (i == splits.Length - 1 || splits[i].Length == 0)
                     continue;
-
-                char lastChar = splits[i][^1];
-                if (Encoding.UTF8.GetByteCount(splits[i]) >= byteThreshold)
-                    splits[i] += isCJChar(lastChar) ? "。" : ". ";
-                else
-                    splits[i] += isCJChar(lastChar) ? "——" : "—";
+                bool cj = isCJChar(splits[i][^1]);
+                splits[i] += Encoding.UTF8.GetByteCount(splits[i]) >= byteThreshold
+                    ? (cj ? "。" : ". ")
+                    : (cj ? "——" : "—");
             }
-            return string.Join("", splits);
+            return string.Concat(splits);
         }
 
-        public static bool isCJChar(char ch)
-        {
-            return
-                (ch >= '\u4E00' && ch <= '\u9FFF') ||   // CJ Unified Ideographs
-                (ch >= '\u3400' && ch <= '\u4DBF') ||   // CJ Unified Ideographs Extension A
-                (ch >= '\u3000' && ch <= '\u303F') ||   // CJ Symbols and Punctuation
-                (ch >= '\u3040' && ch <= '\u309F') ||   // Hiragana
-                (ch >= '\u30A0' && ch <= '\u30FF') ||   // Katakana
-                (ch >= '\u31F0' && ch <= '\u31FF') ||   // Katakana Phonetic Extensions
-                (ch >= '\u3200' && ch <= '\u32FF') ||   // Enclosed CJ Letters and Months
-                (ch >= '\u3300' && ch <= '\u33FF');     // CJ Unit Symbols
-        }
+        public static bool isCJChar(char ch) =>
+            ch is (>= '\u4E00' and <= '\u9FFF') or (>= '\u3400' and <= '\u4DBF') or
+                  (>= '\u3000' and <= '\u30FF') or (>= '\u31F0' and <= '\u33FF');
 
-        public static double Similarity(string text1, string text2)
+        public static double Similarity(string a, string b)
         {
-            if (text1.StartsWith(text2) || text2.StartsWith(text1))
+            if (a.StartsWith(b) || b.StartsWith(a))
                 return 1.0;
-            int distance = LevenshteinDistance(text1, text2);
-            int maxLen = Math.Max(text1.Length, text2.Length);
-            return (maxLen == 0) ? 1.0 : (1.0 - (double)distance / maxLen);
+            int maxLen = Math.Max(a.Length, b.Length);
+            return maxLen == 0 ? 1.0 : 1.0 - (double)LevenshteinDistance(a, b) / maxLen;
         }
 
-        public static int LevenshteinDistance(string text1, string text2)
+        public static int LevenshteinDistance(string a, string b)
         {
-            if (string.IsNullOrEmpty(text1))
-                return string.IsNullOrEmpty(text2) ? 0 : text2.Length;
-            if (string.IsNullOrEmpty(text2))
-                return text1.Length;
+            if (string.IsNullOrEmpty(a))
+                return b?.Length ?? 0;
+            if (string.IsNullOrEmpty(b))
+                return a.Length;
+            if (a.Length > b.Length)
+                (b, a) = (a, b);
 
-            if (text1.Length > text2.Length)
-                (text2, text1) = (text1, text2);
-
-            int len1 = text1.Length;
-            int len2 = text2.Length;
-
-            int[] previous = new int[len1 + 1];
-            int[] current = new int[len1 + 1];
-
-            for (int i = 0; i <= len1; i++)
-                previous[i] = i;
-            for (int j = 1; j <= len2; j++)
+            int[] prev = Enumerable.Range(0, a.Length + 1).ToArray();
+            int[] curr = new int[a.Length + 1];
+            for (int j = 1; j <= b.Length; j++)
             {
-                current[0] = j;
-                for (int i = 1; i <= len1; i++)
-                {
-                    int cost = (text1[i - 1] == text2[j - 1]) ? 0 : 1;
-                    current[i] = Math.Min(
-                        Math.Min(current[i - 1] + 1, previous[i] + 1),
-                        previous[i - 1] + cost);
-                }
-                (current, previous) = (previous, current);
+                curr[0] = j;
+                for (int i = 1; i <= a.Length; i++)
+                    curr[i] = Math.Min(Math.Min(curr[i - 1] + 1, prev[i] + 1), prev[i - 1] + (a[i - 1] == b[j - 1] ? 0 : 1));
+                (curr, prev) = (prev, curr);
             }
-
-            return previous[len1];
+            return prev[a.Length];
         }
 
         public static string NormalizeUrl(string url)
         {
-            var protocolMatch = RegexPatterns.HttpPrefix().Match(url);
-            string protocol = protocolMatch.Success ? protocolMatch.Value : "";
-
-            string rest = url.Substring(protocol.Length);
-            rest = RegexPatterns.MultipleSlashes().Replace(rest, "/");
-            rest = rest.TrimEnd('/');
-
+            string protocol = RegexPatterns.HttpPrefix().Match(url) is { Success: true } m ? m.Value : "";
+            string rest = RegexPatterns.MultipleSlashes().Replace(url[protocol.Length..], "/").TrimEnd('/');
             return protocol + rest;
         }
     }
