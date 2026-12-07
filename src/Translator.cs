@@ -278,10 +278,17 @@ public static class Translator
     private static void UpdateOriginalDisplay(CaptionSnapshot snapshot, CaptionSentence latest, bool sentenceChanged)
     {
         Guid sid = scheduler.SessionId;
-        string overlay = string.Join(" ", snapshot.Sentences.TakeLast(Math.Max(1, Setting.DisplaySentences + 1)).Select(s => s.Text));
+        var visible = snapshot.Sentences.TakeLast(Math.Max(1, Setting.DisplaySentences + 1)).ToArray();
+        string prevOriginal = visible.Length > 1
+            ? string.Join(" ", visible.Take(visible.Length - 1).Select(s => s.Text)) + " "
+            : "";
+        string currOriginal = latest.Text;
+        string overlay = prevOriginal + currOriginal;
         _ = RunOnUiAsync(() =>
         {
             Caption.SetCurrentDisplaySentence(sid, latest.Id);
+            Caption.OverlayPreviousOriginal = prevOriginal;
+            Caption.OverlayCurrentOriginal = currOriginal;
             Caption.OverlayOriginalCaption = overlay;
             Caption.DisplayOriginalCaption = TextUtil.ShortenDisplaySentence(latest.Text, TextUtil.VERYLONG_THRESHOLD);
             Caption.OriginalCaption = latest.Text;
@@ -294,7 +301,8 @@ public static class Translator
             if (LogOnlyFlag)
             {
                 Caption.IsTranslationProvisional = false;
-                Caption.DisplayTranslatedCaption = Caption.OverlayNoticePrefix = "[Paused]";
+                Caption.DisplayTranslatedCaption = "[Paused]";
+                Caption.OverlayNoticePrefix = "[Paused] ";
             }
         });
     }
@@ -392,7 +400,7 @@ public static class Translator
             string notice = d.IsError ? "" : FormatNoticePrefix(Setting.MainWindow.LatencyShow, latencyMs);
             Caption.TranslatedCaption = d.Text;
             Caption.DisplayTranslatedCaption = notice.Length > 0 ? $"{notice} {shortened}" : shortened;
-            Caption.OverlayNoticePrefix = notice;
+            Caption.OverlayNoticePrefix = notice.Length > 0 ? notice + " " : "";
             Caption.OverlayCurrentTranslation = d.Text;
         });
     }
@@ -413,8 +421,9 @@ public static class Translator
             Caption.SetCurrentDisplaySentence(null, null);
             Caption.IsTranslationProvisional = false;
             Caption.OriginalCaption = Caption.TranslatedCaption = Caption.DisplayOriginalCaption =
-                Caption.DisplayTranslatedCaption = Caption.OverlayCurrentTranslation = Caption.OverlayNoticePrefix = "";
-            Caption.OverlayOriginalCaption = " ";
+                Caption.DisplayTranslatedCaption = Caption.OverlayCurrentTranslation = Caption.OverlayNoticePrefix =
+                Caption.OverlayPreviousOriginal = "";
+            Caption.OverlayCurrentOriginal = Caption.OverlayOriginalCaption = " ";
         });
     }
 

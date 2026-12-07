@@ -17,8 +17,10 @@ public class Caption : INotifyPropertyChanged
     private string displayOriginalCaption = "";
     private string displayTranslatedCaption = "";
     private string overlayOriginalCaption = " ";
+    private string overlayPreviousOriginal = "";
+    private string overlayCurrentOriginal = " ";
     private string overlayCurrentTranslation = " ";
-    private string overlayNoticePrefix = " ";
+    private string overlayNoticePrefix = "";
     private bool isTranslationProvisional;
     private Guid? currentDisplaySessionId;
     private long? currentDisplaySentenceId;
@@ -36,6 +38,8 @@ public class Caption : INotifyPropertyChanged
     public string DisplayOriginalCaption { get => displayOriginalCaption; set => Set(ref displayOriginalCaption, value); }
     public string DisplayTranslatedCaption { get => displayTranslatedCaption; set => Set(ref displayTranslatedCaption, value); }
     public string OverlayOriginalCaption { get => overlayOriginalCaption; set => Set(ref overlayOriginalCaption, value); }
+    public string OverlayPreviousOriginal { get => overlayPreviousOriginal; set => Set(ref overlayPreviousOriginal, value); }
+    public string OverlayCurrentOriginal { get => overlayCurrentOriginal; set => Set(ref overlayCurrentOriginal, value); }
     public string OverlayNoticePrefix { get => overlayNoticePrefix; set => Set(ref overlayNoticePrefix, value); }
     public string OverlayCurrentTranslation { get => overlayCurrentTranslation; set => Set(ref overlayCurrentTranslation, value); }
     public bool IsTranslationProvisional

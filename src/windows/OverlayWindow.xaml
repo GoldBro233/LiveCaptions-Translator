@@ -45,17 +45,16 @@
                 <ui:Card x:Name="TranslatedCaptionCard" Grid.Row="0" Style="{StaticResource OverlayCard}">
                     <local:StrokeDecorator x:Name="TranslatedCaptionDecorator" Stroke="Black" StrokeThickness="0">
                         <TextBlock x:Name="TranslatedCaption" FontSize="18" Style="{StaticResource CaptionBlock}">
-                            <Run x:Name="NoticePrefixRun" Text="{Binding OverlayNoticePrefix, UpdateSourceTrigger=PropertyChanged}" FontFamily="Consolas" />
-                            <Run x:Name="PreviousTranslationRun" Text="{Binding OverlayPreviousTranslation, Mode=OneWay}" />
-                            <Run x:Name="CurrentTranslationRun" Text="{Binding OverlayCurrentTranslation, UpdateSourceTrigger=PropertyChanged}" />
+                            <Run x:Name="PreviousTranslationRun" Text="{Binding OverlayPreviousTranslation, Mode=OneWay}" /><Run x:Name="NoticePrefixRun" Text="{Binding OverlayNoticePrefix, Mode=OneWay}" FontFamily="Consolas" /><Run x:Name="CurrentTranslationRun" Text="{Binding OverlayCurrentTranslation, Mode=OneWay}" />
                         </TextBlock>
                     </local:StrokeDecorator>
                 </ui:Card>
 
                 <ui:Card x:Name="OriginalCaptionCard" Grid.Row="1" Style="{StaticResource OverlayCard}">
                     <local:StrokeDecorator x:Name="OriginalCaptionDecorator" Stroke="Black" StrokeThickness="0">
-                        <TextBlock x:Name="OriginalCaption" FontSize="15" Style="{StaticResource CaptionBlock}"
-                                   Text="{Binding OverlayOriginalCaption, UpdateSourceTrigger=PropertyChanged}" />
+                        <TextBlock x:Name="OriginalCaption" FontSize="15" Style="{StaticResource CaptionBlock}">
+                            <Run x:Name="PreviousOriginalRun" Text="{Binding OverlayPreviousOriginal, Mode=OneWay}" /><Run x:Name="CurrentOriginalRun" Text="{Binding OverlayCurrentOriginal, Mode=OneWay}" />
+                        </TextBlock>
                     </local:StrokeDecorator>
                 </ui:Card>
 

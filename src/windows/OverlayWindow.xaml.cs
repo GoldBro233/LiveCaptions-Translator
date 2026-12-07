@@ -74,8 +74,7 @@ public partial class OverlayWindow : Window
 
         ApplyFontBold(s.FontBold);
         ApplyFontStroke();
-        OriginalCaption.Foreground = ColorMap[s.FontColor];
-        UpdateTranslationColor(ColorMap[s.FontColor]);
+        UpdateCaptionColors(ColorMap[s.FontColor]);
         BorderBackground.Background = ColorMap[s.BackgroundColor];
         ApplyFontSize();
         ApplyBackgroundOpacity();
@@ -156,8 +155,7 @@ public partial class OverlayWindow : Window
         var next = Translator.Setting.OverlayWindow.FontColor + 1;
         Translator.Setting.OverlayWindow.FontColor = next > ColorEnum.Black ? ColorEnum.White : next;
         var brush = ColorMap[Translator.Setting.OverlayWindow.FontColor];
-        OriginalCaption.Foreground = TranslatedCaption.Foreground = brush;
-        UpdateTranslationColor(brush);
+        UpdateCaptionColors(brush);
     }
 
     private void Opacity_Click(object sender, RoutedEventArgs e)
@@ -269,14 +267,17 @@ public partial class OverlayWindow : Window
         BorderBackground.Background = new SolidColorBrush(Color.FromArgb((byte)Translator.Setting.OverlayWindow.Opacity, c.R, c.G, c.B));
     }
 
-    private void UpdateTranslationColor(SolidColorBrush brush)
+    private void UpdateCaptionColors(SolidColorBrush primaryBrush)
     {
-        var c = brush.Color;
-        double target = 0.299 * c.R + 0.587 * c.G + 0.114 * c.B > 127 ? 0 : 255;
-        NoticePrefixRun.Foreground = PreviousTranslationRun.Foreground = brush;
-        CurrentTranslationRun.Foreground = new SolidColorBrush(Color.FromRgb(
-            (byte)Math.Clamp(c.R + (target - c.R) * 0.3, 0, 255),
-            (byte)Math.Clamp(c.G + (target - c.G) * 0.4, 0, 255),
-            (byte)Math.Clamp(c.B + (target - c.B) * 0.3, 0, 255)));
+        var c = primaryBrush.Color;
+        var dimmedBrush = new SolidColorBrush(Color.FromArgb(145, c.R, c.G, c.B));
+        if (dimmedBrush.CanFreeze) dimmedBrush.Freeze();
+
+        OriginalCaption.Foreground = TranslatedCaption.Foreground = primaryBrush;
+        PreviousOriginalRun.Foreground = dimmedBrush;
+        CurrentOriginalRun.Foreground = primaryBrush;
+        PreviousTranslationRun.Foreground = dimmedBrush;
+        NoticePrefixRun.Foreground = dimmedBrush;
+        CurrentTranslationRun.Foreground = primaryBrush;
     }
 }

@@ -31,6 +31,8 @@ public class StrokeDecorator : Decorator
         nameof(StrokeThickness), typeof(double), typeof(StrokeDecorator),
         new FrameworkPropertyMetadata(1.0, FrameworkPropertyMetadataOptions.AffectsRender, OnStrokeChanged));
 
+    private readonly HashSet<Run> attachedRuns = new();
+    private TextBlock? attachedTextBlock;
     private Pen? cachedPen;
     private FormattedText? cachedText;
     private Geometry? cachedGeometry;
@@ -38,6 +40,20 @@ public class StrokeDecorator : Decorator
 
     public Brush Stroke { get => (Brush)GetValue(StrokeProperty); set => SetValue(StrokeProperty, value); }
     public double StrokeThickness { get => (double)GetValue(StrokeThicknessProperty); set => SetValue(StrokeThicknessProperty, value); }
+
+    public StrokeDecorator()
+    {
+        Loaded += (_, _) =>
+        {
+            if (Child is TextBlock tb)
+            {
+                EnsureListeners(tb);
+                InvalidateCache();
+                InvalidateVisual();
+            }
+        };
+        Unloaded += (_, _) => DetachListeners();
+    }
 
     private static void OnStrokeChanged(DependencyObject d, DependencyPropertyChangedEventArgs e)
     {
@@ -49,8 +65,8 @@ public class StrokeDecorator : Decorator
     protected override void OnVisualChildrenChanged(DependencyObject visualAdded, DependencyObject visualRemoved)
     {
         base.OnVisualChildrenChanged(visualAdded, visualRemoved);
-        if (visualRemoved is TextBlock oldTb) SetListeners(oldTb, attach: false);
-        if (visualAdded is TextBlock newTb) SetListeners(newTb, attach: true);
+        if (visualRemoved is TextBlock) DetachListeners();
+        if (visualAdded is TextBlock newTb) EnsureListeners(newTb);
         InvalidateCache();
     }
 
@@ -61,6 +77,9 @@ public class StrokeDecorator : Decorator
             base.OnRender(dc);
             return;
         }
+
+        if (EnsureRunListeners(tb))
+            InvalidateCache();
 
         double maxW = tb.ActualWidth > 0 ? tb.ActualWidth : double.MaxValue;
         double maxH = tb.ActualHeight > 0 ? tb.ActualHeight : double.MaxValue;
@@ -147,13 +166,44 @@ public class StrokeDecorator : Decorator
         return arrangeSize;
     }
 
-    private void SetListeners(TextBlock tb, bool attach)
+    private void EnsureListeners(TextBlock tb)
     {
-        UpdateProps(tb, TextBlockProps, attach);
-        if (tb.Inlines != null)
+        if (!ReferenceEquals(attachedTextBlock, tb))
         {
-            foreach (var run in tb.Inlines.OfType<Run>())
-                UpdateProps(run, RunProps, attach);
+            DetachListeners();
+            attachedTextBlock = tb;
+            UpdateProps(tb, TextBlockProps, attach: true);
+        }
+        EnsureRunListeners(tb);
+    }
+
+    private bool EnsureRunListeners(TextBlock tb)
+    {
+        if (tb.Inlines == null) return false;
+        bool added = false;
+        foreach (var inline in tb.Inlines)
+        {
+            if (inline is Run run && attachedRuns.Add(run))
+            {
+                UpdateProps(run, RunProps, attach: true);
+                added = true;
+            }
+        }
+        return added;
+    }
+
+    private void DetachListeners()
+    {
+        if (attachedTextBlock != null)
+        {
+            UpdateProps(attachedTextBlock, TextBlockProps, attach: false);
+            attachedTextBlock = null;
+        }
+        if (attachedRuns.Count > 0)
+        {
+            foreach (var run in attachedRuns)
+                UpdateProps(run, RunProps, attach: false);
+            attachedRuns.Clear();
         }
     }
 
