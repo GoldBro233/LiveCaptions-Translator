@@ -139,6 +139,35 @@ public sealed class HistoryAndContextTests
     }
 
     [Fact]
+    public void PreviousTranslationDoesNotInsertStrayAsciiPeriodsBetweenSentences()
+    {
+        var caption = Caption.GetInstance();
+        caption.ClearContexts();
+        try
+        {
+            var sid = Guid.NewGuid();
+            caption.UpsertContext(MakeEntry(1, sid, 1, "Clause,", "这是第一段，"));
+            caption.UpsertContext(MakeEntry(2, sid, 2, "Quote.", "他说“你好。” "));
+            caption.UpsertContext(MakeEntry(3, sid, 3, "Ellipsis...", "我觉得……"));
+            caption.UpsertContext(MakeEntry(4, sid, 4, "Upgrade to .NET 11", "升级到 .NET 11"));
+            caption.SetCurrentDisplaySentence(sid, 5);
+            caption.OverlayCurrentTranslation = "接下来测试";
+
+            var (prev, curr) = caption.ComputeOverlayTranslationParts(displaySentences: 4);
+            Assert.Equal("这是第一段，他说“你好。”我觉得……升级到 .NET 11。", prev);
+            Assert.Equal("接下来测试", curr);
+            Assert.DoesNotContain(". ", prev, StringComparison.Ordinal);
+            Assert.DoesNotContain("，.", prev, StringComparison.Ordinal);
+            Assert.DoesNotContain("”.", prev, StringComparison.Ordinal);
+        }
+        finally
+        {
+            caption.OverlayCurrentTranslation = "";
+            caption.ClearContexts();
+        }
+    }
+
+    [Fact]
     public void LoadsLegacySettingJsonWithDefaultsAndNormalizedOpenAIBaseUrl()
     {
         string tempJson = Path.Combine(Path.GetTempPath(), $"lct_setting_{Guid.NewGuid():N}.json");

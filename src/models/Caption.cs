@@ -12,6 +12,8 @@ public class Caption : INotifyPropertyChanged
     public const int MAX_CONTEXTS = 10;
 
     private static readonly SearchValues<string> ErrorMarkers = SearchValues.Create(["[ERROR]", "[WARNING]"], StringComparison.Ordinal);
+    private static readonly SearchValues<char> SoftOrTerminalEnd = SearchValues.Create(".?!。？！,，、;；:：…—–");
+    private static readonly SearchValues<char> ClosingWrappers = SearchValues.Create("\"”’'」』》）)]");
     private static Caption? instance;
     private readonly Lock contextsLock = new();
     private readonly List<TranslationHistoryEntry> contexts = new(MAX_CONTEXTS);
@@ -177,31 +179,48 @@ public class Caption : INotifyPropertyChanged
     private static string FormatEntriesText(IEnumerable<TranslationHistoryEntry> entries, TextType textType)
     {
         var sb = new StringBuilder();
+        string lastSentence = "";
         foreach (var entry in entries)
         {
             string current = RegexPatterns.NoticePrefix().Replace(
-                textType == TextType.Caption ? entry.SourceText : entry.TranslatedText, "");
+                textType == TextType.Caption ? entry.SourceText : entry.TranslatedText, "").Trim();
             if (current.Length == 0)
                 continue;
             if (sb.Length > 0)
-            {
-                char last = sb[^1];
-                if (Array.IndexOf(TextUtil.PUNC_EOS, last) < 0)
-                    sb.Append(TextUtil.isCJChar(last) ? "。" : ". ");
-                else if (!TextUtil.isCJChar(last))
-                    sb.Append(' ');
-            }
+                AppendBoundary(sb, lastSentence);
             sb.Append(current);
+            lastSentence = current;
         }
 
-        string previous = textType == TextType.Translation
-            ? RegexPatterns.NoticePrefix().Replace(sb.ToString(), "")
-            : sb.ToString();
-        if (previous.Length > 0 && !TextUtil.EosSearch.Contains(previous[^1]))
-            previous += TextUtil.isCJChar(previous[^1]) ? "。" : ".";
-        if (previous.Length > 0 && previous[^1] < 0x80)
-            previous += " ";
-        return previous;
+        if (sb.Length == 0)
+            return "";
+
+        AppendBoundary(sb, lastSentence);
+        string previous = sb.ToString();
+        return textType == TextType.Translation
+            ? RegexPatterns.NoticePrefix().Replace(previous, "")
+            : previous;
+    }
+
+    private static bool ContainsCjk(ReadOnlySpan<char> text)
+    {
+        for (int i = 0; i < text.Length; i++)
+            if (TextUtil.isCJChar(text[i])) return true;
+        return false;
+    }
+
+    private static void AppendBoundary(StringBuilder sb, ReadOnlySpan<char> lastSentence)
+    {
+        int idx = sb.Length - 1;
+        while (idx > 0 && ClosingWrappers.Contains(sb[idx])) idx--;
+        char effectiveLast = sb[idx];
+        bool isCjk = ContainsCjk(lastSentence);
+
+        if (!SoftOrTerminalEnd.Contains(effectiveLast))
+            sb.Append(isCjk ? '。' : '.');
+
+        if (!isCjk && sb[^1] < 0x80)
+            sb.Append(' ');
     }
 
     public IEnumerable<TranslationHistoryEntry> GetPreviousContexts(int count, bool excludeCurrentDisplayed = false)
