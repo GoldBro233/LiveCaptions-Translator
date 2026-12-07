@@ -10,7 +10,7 @@ public static partial class RegexPatterns
     [GeneratedRegex(@"([A-Z])\s*\.\s*([A-Z])(?=[A-Za-z]+)")]
     public static partial Regex AcronymWithWords();
 
-    [GeneratedRegex(@"\s*([.!?,])\s*")]
+    [GeneratedRegex(@"\s*([!?]+|\.{2,}|(?<!\.)\.(?!\.|[a-z0-9])|(?<![A-Za-z0-9])\.(?!\.)|,(?!\d)|(?<!\d),)\s*")]
     public static partial Regex PunctuationSpace();
 
     [GeneratedRegex(@"\s*([。！？，、])\s*")]

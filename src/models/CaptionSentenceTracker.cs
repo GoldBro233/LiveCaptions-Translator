@@ -54,7 +54,7 @@ public sealed class CaptionSentenceTracker
             var (start, len) = ranges[i];
             ReadOnlySpan<char> span = text.AsSpan(start, len);
             int oldIndex = i + shift;
-            bool isFinal = i < count - 1 || (len > 0 && TextUtil.EosSearch.Contains(span[^1]));
+            bool isFinal = i < count - 1 || (len > 0 && EndsWithTerminalEos(span));
 
             if (!sourceReset && oldIndex >= 0 && oldIndex < previous.Count)
             {
@@ -190,12 +190,119 @@ public sealed class CaptionSentenceTracker
         while (end > offset && char.IsWhiteSpace(full[end - 1])) end--;
         while (offset < end)
         {
-            int relEos = full[offset..end].IndexOfAny(TextUtil.EosSearch);
-            int segEnd = relEos < 0 ? end : offset + relEos + 1;
+            int search = offset;
+            int segEnd = end;
+            while (search < end)
+            {
+                int relEos = full[search..end].IndexOfAny(TextUtil.EosSearch);
+                if (relEos < 0) break;
+                int eosIdx = search + relEos;
+                int clusterEnd = eosIdx + 1;
+                while (clusterEnd < end && TextUtil.EosSearch.Contains(full[clusterEnd]))
+                    clusterEnd++;
+
+                if (IsSentenceBoundary(full, offset, eosIdx, clusterEnd, end))
+                {
+                    segEnd = clusterEnd;
+                    break;
+                }
+                search = clusterEnd;
+            }
             AppendTrimmedWithSoftSplits(full, offset, segEnd, output);
             offset = segEnd;
             while (offset < end && char.IsWhiteSpace(full[offset])) offset++;
         }
+    }
+
+    private static bool EndsWithTerminalEos(ReadOnlySpan<char> span)
+    {
+        if (span.Length == 0 || !TextUtil.EosSearch.Contains(span[^1])) return false;
+        if (span[^1] != '.') return true;
+        int eosIdx = span.Length - 1;
+        if (eosIdx > 0 && span[eosIdx - 1] == '.') return true; // ellipsis at end
+        return !IsNonTerminalAbbreviation(span, 0, eosIdx, hasFollowingText: false, nextNonWs: '\0');
+    }
+
+    private static bool IsSentenceBoundary(ReadOnlySpan<char> full, int segStart, int eosIdx, int clusterEnd, int end)
+    {
+        if (full[eosIdx] != '.') return true;
+
+        // Multi-dot ellipsis ("...", ".."): treat as hesitation pause if followed by lowercase word
+        if (clusterEnd - eosIdx >= 2)
+        {
+            int next = clusterEnd;
+            while (next < end && char.IsWhiteSpace(full[next])) next++;
+            return next >= end || !char.IsLower(full[next]);
+        }
+
+        if (clusterEnd < end && !char.IsWhiteSpace(full[clusterEnd]))
+        {
+            // Decimals (3.14, .5), version numbers (v2.0), domains/paths (github.com, e.g.)
+            if (char.IsDigit(full[clusterEnd])) return false;
+            if (eosIdx > segStart && char.IsAsciiLetterOrDigit(full[eosIdx - 1]) && char.IsAsciiLetterOrDigit(full[clusterEnd]))
+                return false;
+        }
+
+        int nextIdx = clusterEnd;
+        while (nextIdx < end && char.IsWhiteSpace(full[nextIdx])) nextIdx++;
+        char nextNonWs = nextIdx < end ? full[nextIdx] : '\0';
+        return !IsNonTerminalAbbreviation(full, segStart, eosIdx, nextIdx < end, nextNonWs);
+    }
+
+    private static bool IsNonTerminalAbbreviation(
+        ReadOnlySpan<char> full, int segStart, int eosIdx, bool hasFollowingText, char nextNonWs)
+    {
+        if (eosIdx <= segStart) return false;
+
+        // Dotted Latin abbreviations: e.g., i.e.
+        if (eosIdx - segStart >= 3 && full[eosIdx - 2] == '.')
+        {
+            int start3 = eosIdx - 3;
+            bool boundary = start3 == segStart || !char.IsLetterOrDigit(full[start3 - 1]);
+            if (boundary)
+            {
+                var abbr3 = full[start3..eosIdx];
+                if (abbr3.Equals("e.g", StringComparison.OrdinalIgnoreCase) ||
+                    abbr3.Equals("i.e", StringComparison.OrdinalIgnoreCase))
+                    return true;
+            }
+        }
+
+        int wordStart = eosIdx;
+        while (wordStart > segStart && char.IsAsciiLetter(full[wordStart - 1])) wordStart--;
+        int wordLen = eosIdx - wordStart;
+        if (wordLen is < 2 or > 6) return false;
+        if (wordStart > segStart && char.IsLetterOrDigit(full[wordStart - 1])) return false;
+
+        var word = full[wordStart..eosIdx];
+        // Titles / prefixes that are always followed by a name or number
+        if (word.Equals("Mr", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("Mrs", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("Ms", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("Dr", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("Prof", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("Sr", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("Jr", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("St", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("vs", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("Fig", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("No", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("Rev", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("Vol", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("Eq", StringComparison.OrdinalIgnoreCase) ||
+            word.Equals("approx", StringComparison.OrdinalIgnoreCase))
+            return true;
+
+        // "etc." / "Inc." / "Ltd." can end a sentence before a capitalized new sentence,
+        // but stay mid-sentence if followed by lowercase/comma.
+        if (hasFollowingText && !char.IsUpper(nextNonWs) &&
+            (word.Equals("etc", StringComparison.OrdinalIgnoreCase) ||
+             word.Equals("Inc", StringComparison.OrdinalIgnoreCase) ||
+             word.Equals("Ltd", StringComparison.OrdinalIgnoreCase) ||
+             word.Equals("Corp", StringComparison.OrdinalIgnoreCase)))
+            return true;
+
+        return false;
     }
 
     private static void AppendTrimmedWithSoftSplits(ReadOnlySpan<char> full, int start, int end, List<(int Start, int Length)> output)

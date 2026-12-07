@@ -145,4 +145,51 @@ public sealed class CaptionSentenceTrackerTests
         Assert.Equal(firstChunk, tick2.Sentences[0].Text);
         Assert.False(tick2.Sentences[0].Changed);
     }
+
+    [Fact]
+    public void PreservesDecimalsThousandsAndDomainsThroughNormalizeAndSplit()
+    {
+        var tracker = new CaptionSentenceTracker();
+        string normalized = TextUtil.NormalizeCaption(
+            "Pi is 3.14 and costs 1,000 dollars on github.com today. Version v2.0 ships now!");
+
+        var snap = tracker.Update(normalized);
+        Assert.Equal(2, snap.Sentences.Count);
+        Assert.Equal("Pi is 3.14 and costs 1,000 dollars on github.com today.", snap.Sentences[0].Text);
+        Assert.True(snap.Sentences[0].IsFinal);
+        Assert.Equal("Version v2.0 ships now!", snap.Sentences[1].Text);
+        Assert.True(snap.Sentences[1].IsFinal);
+    }
+
+    [Fact]
+    public void DoesNotSplitCommonAbbreviationsOrPrematurelyFinalizeTrailingTitle()
+    {
+        var tracker = new CaptionSentenceTracker();
+
+        var partial = tracker.Update("Please ask Dr.");
+        Assert.Single(partial.Sentences);
+        Assert.False(partial.Sentences[0].IsFinal);
+
+        var full = tracker.Update("Please ask Dr. Smith vs. Prof. Lee, e.g. in Fig. 2. Next sentence.");
+        Assert.Equal(2, full.Sentences.Count);
+        Assert.Equal("Please ask Dr. Smith vs. Prof. Lee, e.g. in Fig. 2.", full.Sentences[0].Text);
+        Assert.True(full.Sentences[0].IsFinal);
+        Assert.Equal("Next sentence.", full.Sentences[1].Text);
+    }
+
+    [Fact]
+    public void HandlesEllipsisAndClusteredPunctuationWithoutOrphanTokens()
+    {
+        var tracker = new CaptionSentenceTracker();
+
+        var hesitation = tracker.Update(TextUtil.NormalizeCaption("Wait... really?! Yes!!"));
+        Assert.Equal(2, hesitation.Sentences.Count);
+        Assert.Equal("Wait... really?!", hesitation.Sentences[0].Text);
+        Assert.Equal("Yes!!", hesitation.Sentences[1].Text);
+
+        var newTopic = tracker.Update(TextUtil.NormalizeCaption("Well... Next topic."));
+        Assert.Equal(2, newTopic.Sentences.Count);
+        Assert.Equal("Well...", newTopic.Sentences[0].Text);
+        Assert.Equal("Next topic.", newTopic.Sentences[1].Text);
+    }
 }

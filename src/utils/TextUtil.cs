@@ -154,4 +154,13 @@ public static class TextUtil
         string rest = RegexPatterns.MultipleSlashes().Replace(url[protocol.Length..], "/").TrimEnd('/');
         return protocol + rest;
     }
+
+    public static string NormalizeCaption(string text)
+    {
+        text = RegexPatterns.Acronym().Replace(text, "$1$2");
+        text = RegexPatterns.AcronymWithWords().Replace(text, "$1 $2");
+        text = RegexPatterns.PunctuationSpace().Replace(text, "$1 ");
+        text = RegexPatterns.CJPunctuationSpace().Replace(text, "$1");
+        return ReplaceNewlines(text, MEDIUM_THRESHOLD);
+    }
 }

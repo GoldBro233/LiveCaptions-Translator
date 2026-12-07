@@ -16,28 +16,49 @@ public static class LiveCaptionsHandler
     {
         foreach (var p in Process.GetProcessesByName(PROCESS_NAME))
         {
-            p.Kill();
-            p.WaitForExit();
+            try
+            {
+                p.Kill();
+                p.WaitForExit(3000);
+            }
+            catch { }
+            finally { p.Dispose(); }
         }
-        var process = Process.Start(PROCESS_NAME);
+        using var process = Process.Start(PROCESS_NAME)
+            ?? throw new InvalidOperationException("Failed to start LiveCaptions process.");
 
-        AutomationElement? window = null;
-        for (int attempts = 0; window == null || window.Current.ClassName != "LiveCaptionsDesktopWindow"; attempts++)
+        var sw = Stopwatch.StartNew();
+        var timeout = TimeSpan.FromSeconds(15);
+        while (sw.Elapsed < timeout)
         {
-            window = AutomationElement.RootElement.FindFirst(
-                TreeScope.Children, new PropertyCondition(AutomationElement.ProcessIdProperty, process.Id));
-            if (attempts > 10000)
-                throw new Exception("Failed to launch LiveCaptions!");
+            if (process.HasExited)
+                throw new InvalidOperationException("LiveCaptions exited unexpectedly during startup.");
+
+            try
+            {
+                var window = AutomationElement.RootElement.FindFirst(
+                    TreeScope.Children, new PropertyCondition(AutomationElement.ProcessIdProperty, process.Id));
+                if (window != null && window.Current.ClassName == "LiveCaptionsDesktopWindow")
+                    return window;
+            }
+            catch (ElementNotAvailableException) { }
+
+            Thread.Sleep(50);
         }
-        return window;
+        throw new TimeoutException("Timed out waiting for LiveCaptions window to appear.");
     }
 
     public static void KillLiveCaptions(AutomationElement window)
     {
-        WindowsAPI.GetWindowThreadProcessId(GetHwnd(window), out int processId);
-        var process = Process.GetProcessById(processId);
-        process.Kill();
-        process.WaitForExit();
+        try
+        {
+            WindowsAPI.GetWindowThreadProcessId(GetHwnd(window), out int processId);
+            if (processId <= 0) return;
+            using var process = Process.GetProcessById(processId);
+            process.Kill();
+            process.WaitForExit(3000);
+        }
+        catch { }
     }
 
     public static void HideLiveCaptions(AutomationElement window)

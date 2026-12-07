@@ -50,7 +50,8 @@ public static class Translator
 
     static Translator()
     {
-        Window = LaunchHiddenLiveCaptions();
+        try { Window = LaunchHiddenLiveCaptions(); }
+        catch { Window = null; }
         if (!File.Exists(Path.Combine(Directory.GetCurrentDirectory(), Setting.FILENAME)))
             FirstUseFlag = true;
         Caption = Caption.GetInstance();
@@ -75,8 +76,17 @@ public static class Translator
         {
             if (Window == null)
             {
-                Window = LaunchHiddenLiveCaptions();
-                BeginNewSession(clearContexts: true);
+                try
+                {
+                    Window = LaunchHiddenLiveCaptions();
+                    BeginNewSession(clearContexts: true);
+                }
+                catch (Exception ex)
+                {
+                    Window = null;
+                    _ = RunOnUiAsync(() => SnackbarHost.Show(
+                        "[ERROR] Failed to launch LiveCaptions.", ex.Message, SnackbarType.Error, timeout: 3, closeButton: true));
+                }
                 lifetime.Token.WaitHandle.WaitOne(2000);
                 continue;
             }
@@ -87,7 +97,7 @@ public static class Translator
                 _ = Window.Current.Name;
                 fullText = LiveCaptionsHandler.GetCaptions(Window);
             }
-            catch (ElementNotAvailableException)
+            catch (Exception ex) when (ex is ElementNotAvailableException or InvalidOperationException or System.Runtime.InteropServices.COMException)
             {
                 Window = null;
                 BeginNewSession(clearContexts: true);
@@ -108,7 +118,7 @@ public static class Translator
                 {
                     string rawText = fullText;
                     lastRawCaption = rawText;
-                    fullText = NormalizeCaption(fullText);
+                    fullText = TextUtil.NormalizeCaption(fullText);
                     var snapshot = sentenceTracker.Update(fullText);
                     if (snapshot.SourceReset)
                     {
@@ -406,15 +416,6 @@ public static class Translator
                 Caption.DisplayTranslatedCaption = Caption.OverlayCurrentTranslation = Caption.OverlayNoticePrefix = "";
             Caption.OverlayOriginalCaption = " ";
         });
-    }
-
-    private static string NormalizeCaption(string text)
-    {
-        text = RegexPatterns.Acronym().Replace(text, "$1$2");
-        text = RegexPatterns.AcronymWithWords().Replace(text, "$1 $2");
-        text = RegexPatterns.PunctuationSpace().Replace(text, "$1 ");
-        text = RegexPatterns.CJPunctuationSpace().Replace(text, "$1");
-        return TextUtil.ReplaceNewlines(text, TextUtil.MEDIUM_THRESHOLD);
     }
 
     private static Task RunOnUiAsync(Action action)
