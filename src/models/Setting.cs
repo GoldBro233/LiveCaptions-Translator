@@ -23,7 +23,7 @@ public class Setting : INotifyPropertyChanged
 
     private int maxSyncInterval = 3, numContexts = 2, displaySentences = 1;
     private bool contextAware;
-    private string apiName = "Google", targetLanguage = "zh-CN";
+    private string apiName = TranslateAPI.OpenAIApiName, targetLanguage = "zh-CN";
     private string prompt =
         "As an professional simultaneous interpreter with specialized knowledge in the all fields, " +
         "you can provide a fluent and precise oral translation for any sentence, even if the sentence is incomplete. " +
@@ -61,8 +61,13 @@ public class Setting : INotifyPropertyChanged
     [JsonInclude] public Dictionary<string, List<TranslateAPIConfig>> Configs { get => configs; set => Set(ref configs, value); }
     public Dictionary<string, int> ConfigIndices { get => configIndices; set => Set(ref configIndices, value); }
 
+    [JsonIgnore]
+    public OpenAIConfig ActiveOpenAIConfig => (OpenAIConfig)this[TranslateAPI.OpenAIApiName];
+
     public TranslateAPIConfig this[string key] =>
-        configs.TryGetValue(key, out var list) && configIndices.TryGetValue(key, out var idx) ? list[idx] : new();
+        configs.TryGetValue(key, out var list) && list.Count > 0 && configIndices.TryGetValue(key, out var idx)
+            ? list[Math.Clamp(idx, 0, list.Count - 1)]
+            : new OpenAIConfig();
 
     public Setting()
     {
@@ -72,8 +77,8 @@ public class Setting : INotifyPropertyChanged
             ["MainWindow"] = string.Format(CultureInfo.InvariantCulture, "{0}, {1}, {2}, {3}", (sw - 775) / 2, sh * 3 / 4 - 167, 775, 167),
             ["OverlayWindow"] = string.Format(CultureInfo.InvariantCulture, "{0}, {1}, {2}, {3}", (sw - 650) / 2, sh * 5 / 6 - 135, 650, 135),
         };
-        configs = TranslateAPI.TRANSLATE_FUNCTIONS.Keys.ToDictionary(k => k, k => new List<TranslateAPIConfig> { TranslateAPIConfig.CreateDefault(k) });
-        configIndices = TranslateAPI.TRANSLATE_FUNCTIONS.Keys.ToDictionary(k => k, _ => 0);
+        configs = new() { [TranslateAPI.OpenAIApiName] = [new OpenAIConfig()] };
+        configIndices = new() { [TranslateAPI.OpenAIApiName] = 0 };
         AttachConfigOwners();
     }
 
@@ -85,33 +90,28 @@ public class Setting : INotifyPropertyChanged
         if (cachedSnapshot != null && cachedSnapshotVersion == ConfigurationVersion)
             return cachedSnapshot;
 
-        var cfg = this[ApiName];
+        var oai = ActiveOpenAIConfig;
         var protocol = OpenAIProtocol.ChatCompletions;
-        if (cfg is OpenAIConfig oai) Enum.TryParse(oai.Protocol, true, out protocol);
-        var llm = cfg as BaseLLMConfig;
+        Enum.TryParse(oai.Protocol, true, out protocol);
         cachedSnapshotVersion = ConfigurationVersion;
         return cachedSnapshot = new TranslationSettingsSnapshot(
-            ApiName,
-            ConfigIndices.GetValueOrDefault(ApiName),
+            TranslateAPI.OpenAIApiName,
+            ConfigIndices.GetValueOrDefault(TranslateAPI.OpenAIApiName),
             TargetLanguage,
             Prompt,
             ContextAware,
-            llm?.ModelName ?? "",
-            llm?.Temperature ?? 0,
-            (cfg as IHasApiKey)?.ApiKey ?? "",
-            (cfg as IHasApiUrl)?.ApiUrl ?? "",
-            cfg is OllamaConfig oc ? oc.Keep_alive : 0,
+            oai.ModelName,
+            oai.Temperature,
+            oai.ApiKey,
+            oai.ApiUrl,
+            0,
             protocol,
-            cfg is OpenAIConfig { Stream: true },
+            oai.Stream,
             ConfigurationVersion,
-            new Dictionary<string, string>(StringComparer.Ordinal)
-            {
-                ["AppKey"] = cfg is YoudaoConfig y ? y.AppKey : "",
-                ["AppId"] = cfg is BaiduConfig b ? b.AppId : "",
-                ["SourceLanguage"] = cfg is MTranServerConfig m ? m.SourceLanguage : ""
-            },
-            (cfg as IHasAppSecret)?.AppSecret ?? "");
+            EmptyParameters);
     }
+
+    private static readonly IReadOnlyDictionary<string, string> EmptyParameters = new Dictionary<string, string>(0);
 
     public static Setting Load()
     {
@@ -130,13 +130,14 @@ public class Setting : INotifyPropertyChanged
         }
         else setting = new();
 
-        foreach (string key in TranslateAPI.TRANSLATE_FUNCTIONS.Keys)
-        {
-            if (!setting.Configs.ContainsKey(key)) setting.Configs[key] = [TranslateAPIConfig.CreateDefault(key)];
-            setting.ConfigIndices.TryAdd(key, 0);
-        }
-        if (setting.Configs.TryGetValue("OpenAI", out var openAIs))
-            foreach (var c in openAIs.OfType<OpenAIConfig>()) c.SetApiUrlSilently(TranslateAPI.NormalizeOpenAIBaseUrl(c.ApiUrl));
+        setting.apiName = TranslateAPI.OpenAIApiName;
+        if (!setting.Configs.TryGetValue(TranslateAPI.OpenAIApiName, out var openAIs) || openAIs.Count == 0)
+            setting.Configs[TranslateAPI.OpenAIApiName] = openAIs = [new OpenAIConfig()];
+        int idx = setting.ConfigIndices.GetValueOrDefault(TranslateAPI.OpenAIApiName);
+        setting.ConfigIndices = new() { [TranslateAPI.OpenAIApiName] = Math.Clamp(idx, 0, openAIs.Count - 1) };
+
+        foreach (var c in openAIs.OfType<OpenAIConfig>())
+            c.SetApiUrlSilently(TranslateAPI.NormalizeOpenAIBaseUrl(c.ApiUrl));
 
         setting.AttachConfigOwners();
         return setting;
@@ -179,7 +180,7 @@ public class Setting : INotifyPropertyChanged
     internal void NotifyConfigChanged(TranslateAPIConfig? changed = null)
     {
         ConfigurationVersion++;
-        ActiveChangeHandler?.Invoke(changed == null || ReferenceEquals(this[ApiName], changed));
+        ActiveChangeHandler?.Invoke(changed == null || ReferenceEquals(this[TranslateAPI.OpenAIApiName], changed));
     }
 
     public void OnPropertyChanged([CallerMemberName] string? propName = null)

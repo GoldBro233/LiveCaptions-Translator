@@ -7,12 +7,6 @@ namespace LiveCaptionsTranslator.apis;
 
 public sealed class ConfigDictConverter : JsonConverter<Dictionary<string, List<TranslateAPIConfig>>>
 {
-    private static Type ResolveType(string key)
-    {
-        var type = Type.GetType($"LiveCaptionsTranslator.models.{key}Config");
-        return type != null && typeof(TranslateAPIConfig).IsAssignableFrom(type) ? type : typeof(TranslateAPIConfig);
-    }
-
     public override Dictionary<string, List<TranslateAPIConfig>> Read(
         ref Utf8JsonReader reader, Type typeToConvert, JsonSerializerOptions options)
     {
@@ -27,15 +21,22 @@ public sealed class ConfigDictConverter : JsonConverter<Dictionary<string, List<
             if (reader.TokenType != JsonTokenType.StartArray)
                 throw new JsonException("Expected a StartArray token.");
 
-            var configType = ResolveType(key);
-            var list = new List<TranslateAPIConfig>();
-            while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+            if (key == TranslateAPI.OpenAIApiName)
             {
-                var config = (TranslateAPIConfig?)JsonSerializer.Deserialize(ref reader, configType, options)
-                    ?? throw new JsonException($"Unable to deserialize config '{key}'.");
-                list.Add(config);
+                var list = new List<TranslateAPIConfig>();
+                while (reader.Read() && reader.TokenType != JsonTokenType.EndArray)
+                {
+                    var config = JsonSerializer.Deserialize<OpenAIConfig>(ref reader, options)
+                        ?? throw new JsonException("Unable to deserialize OpenAI config.");
+                    list.Add(config);
+                }
+                configs[key] = list;
             }
-            configs[key] = list;
+            else
+            {
+                // Safely skip legacy provider entries from older setting.json files.
+                reader.Skip();
+            }
         }
 
         if (reader.TokenType != JsonTokenType.EndObject)
@@ -47,15 +48,14 @@ public sealed class ConfigDictConverter : JsonConverter<Dictionary<string, List<
         Utf8JsonWriter writer, Dictionary<string, List<TranslateAPIConfig>> value, JsonSerializerOptions options)
     {
         writer.WriteStartObject();
-        foreach (var (key, list) in value)
+        if (value.TryGetValue(TranslateAPI.OpenAIApiName, out var list))
         {
-            writer.WritePropertyName(key);
-            var configType = ResolveType(key);
+            writer.WritePropertyName(TranslateAPI.OpenAIApiName);
             writer.WriteStartArray();
             foreach (var config in list)
-                JsonSerializer.Serialize(writer, config, configType, options);
+                JsonSerializer.Serialize(writer, config, typeof(OpenAIConfig), options);
             writer.WriteEndArray();
         }
         writer.WriteEndObject();
     }
-}
+}

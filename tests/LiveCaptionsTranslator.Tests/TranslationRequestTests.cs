@@ -50,24 +50,68 @@ public sealed class TranslationRequestTests
     }
 
     [Fact]
-    public void YoudaoAndBaiduAppSecretAreExcludedFromCacheKey()
+    public void LegacySettingJsonMigratesCleanlyToOpenAI()
     {
-        var setting = new Setting { ApiName = "Youdao" };
-        var youdao = Assert.IsType<YoudaoConfig>(setting["Youdao"]);
-        youdao.AppKey = "app-key-123";
-        youdao.AppSecret = "super-secret-youdao";
+        string tempFile = Path.Combine(Path.GetTempPath(), $"lct_legacy_{Guid.NewGuid():N}.json");
+        try
+        {
+            File.WriteAllText(tempFile, """
+            {
+              "ApiName": "Google",
+              "TargetLanguage": "ja-JP",
+              "ConfigIndices": { "Google": 0, "DeepL": 0, "OpenAI": 1 },
+              "Configs": {
+                "Google": [{}],
+                "DeepL": [{ "ApiUrl": "https://api-free.deepl.com/v2/translate", "ApiKey": "legacy" }],
+                "OpenAI": [
+                  { "ApiUrl": "https://api.openai.com/v1/chat/completions", "ApiKey": "sk-1", "ModelName": "gpt-4o-mini" },
+                  { "ApiUrl": "https://api.deepseek.com/v1/responses", "ApiKey": "sk-2", "ModelName": "deepseek-chat", "Stream": true }
+                ]
+              }
+            }
+            """);
 
-        var request = new TranslationRequest(
-            Guid.NewGuid(),
-            1,
-            1,
-            "Hello",
-            true,
-            Array.Empty<TranslationContext>(),
-            setting.CreateTranslationSnapshot());
+            var loaded = Setting.Load(tempFile);
+            Assert.Equal("OpenAI", loaded.ApiName);
+            Assert.Equal("ja-JP", loaded.TargetLanguage);
+            Assert.Single(loaded.Configs);
+            Assert.Equal(2, loaded.Configs["OpenAI"].Count);
+            Assert.Equal(1, loaded.ConfigIndices["OpenAI"]);
+            Assert.Equal("https://api.deepseek.com/v1", loaded.ActiveOpenAIConfig.ApiUrl);
+            Assert.Equal("deepseek-chat", loaded.ActiveOpenAIConfig.ModelName);
+            Assert.True(loaded.ActiveOpenAIConfig.Stream);
+            Assert.Equal("https://api.openai.com/v1", ((OpenAIConfig)loaded.Configs["OpenAI"][0]).ApiUrl);
+        }
+        finally
+        {
+            if (File.Exists(tempFile)) File.Delete(tempFile);
+        }
+    }
 
-        Assert.Equal("super-secret-youdao", request.Settings.ApiSecret);
-        Assert.DoesNotContain("super-secret-youdao", request.CacheKey, StringComparison.Ordinal);
+    [Fact]
+    public void OpenAIUtf8SerializerProducesValidChatAndResponsesPayloads()
+    {
+        var req = CreateRequest(new TranslationContext("Hello", "你好"), apiKey: "sk-secret");
+
+        byte[] chatBytes = LiveCaptionsTranslator.apis.TranslateAPI.SerializeOpenAIRequestUtf8(req, isResponses: false);
+        using (var doc = System.Text.Json.JsonDocument.Parse(chatBytes))
+        {
+            var root = doc.RootElement;
+            Assert.Equal("model", root.GetProperty("model").GetString());
+            Assert.True(root.GetProperty("stream").GetBoolean());
+            Assert.Equal(4, root.GetProperty("messages").GetArrayLength());
+            Assert.Equal("🔤 Current 🔤", root.GetProperty("messages")[3].GetProperty("content").GetString());
+        }
+
+        byte[] respBytes = LiveCaptionsTranslator.apis.TranslateAPI.SerializeOpenAIRequestUtf8(req, isResponses: true);
+        using (var doc = System.Text.Json.JsonDocument.Parse(respBytes))
+        {
+            var root = doc.RootElement;
+            Assert.Equal("model", root.GetProperty("model").GetString());
+            Assert.Equal("Translate to zh-CN", root.GetProperty("instructions").GetString());
+            Assert.Equal(3, root.GetProperty("input").GetArrayLength());
+            Assert.Equal("🔤 Current 🔤", root.GetProperty("input")[2].GetProperty("content").GetString());
+        }
     }
 
     [Fact]

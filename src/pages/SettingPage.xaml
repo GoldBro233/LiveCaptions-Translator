@@ -16,7 +16,7 @@
             <EventSetter Event="MouseLeave" Handler="Info_MouseLeave" />
         </Style>
         <Style x:Key="FieldCombo" TargetType="ComboBox" BasedOn="{StaticResource {x:Type ComboBox}}">
-            <Setter Property="Width" Value="150" />
+            <Setter Property="Width" Value="160" />
             <Setter Property="Height" Value="30" />
             <Setter Property="Padding" Value="10,4,10,7" />
             <Setter Property="FontSize" Value="13.3" />
@@ -68,13 +68,14 @@
                     <TextBlock Margin="2.5,0,0,5" Text="API Interval" />
                     <ui:Flyout x:Name="FrequencyInfoFlyout">
                         <TextBlock Width="300" TextWrapping="Wrap">
-                            <Run Text="Determines the frequency of translate API calls. The smaller it is, the more frequent API calls.&#x0A;The translate API is called once after the caption changes " />
-                            <Run FontWeight="SemiBold" Text="[API Interval]" /><Run Text=" times." />
+                            <Run Text="Controls the minimum throttle interval between live partial translation requests (" />
+                            <Run FontWeight="SemiBold" Text="API Interval × 100 ms" />
+                            <Run Text=", from 100 ms to 1000 ms).&#x0A;Lower values feel faster but send more requests. Completed sentences are translated immediately." />
                         </TextBlock>
                     </ui:Flyout>
                     <Button Style="{StaticResource InfoBtn}" Tag="FrequencyInfoFlyout"><ui:SymbolIcon Symbol="Info16" /></Button>
                 </StackPanel>
-                <Slider Width="120" Margin="0,0,5,0" AutoToolTipPlacement="TopLeft" AutoToolTipPrecision="0" Maximum="10"
+                <Slider Width="120" Margin="0,0,5,0" AutoToolTipPlacement="TopLeft" AutoToolTipPrecision="0" Minimum="1" Maximum="10"
                         Value="{Binding MaxSyncInterval, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}" />
             </StackPanel>
         </StackPanel>
@@ -82,27 +83,25 @@
         <StackPanel Grid.Column="1">
             <StackPanel Margin="15,0,0,0">
                 <StackPanel VerticalAlignment="Center" Orientation="Horizontal">
-                    <TextBlock Margin="2.5,0,0,5" Text="Translate API" />
-                    <ui:Flyout x:Name="TranslateAPIInfoFlyout">
-                        <TextBlock Width="300" Text="Except for Google and Google2, all other APIs require configuring before they can be used." TextWrapping="Wrap" />
+                    <TextBlock Margin="2.5,0,0,5" Text="OpenAI Profile" />
+                    <ui:Flyout x:Name="ProfileInfoFlyout">
+                        <TextBlock Width="300" Text="Quickly switch between saved OpenAI-compatible endpoint profiles. Click API Setting → Open to add, edit, or test profiles." TextWrapping="Wrap" />
                     </ui:Flyout>
-                    <Button Style="{StaticResource InfoBtn}" Tag="TranslateAPIInfoFlyout"><ui:SymbolIcon Symbol="Info16" /></Button>
+                    <Button Style="{StaticResource InfoBtn}" Tag="ProfileInfoFlyout"><ui:SymbolIcon Symbol="Info16" /></Button>
                 </StackPanel>
-                <ComboBox x:Name="TranslateAPIBox" Style="{StaticResource FieldCombo}"
-                          SelectedItem="{Binding ApiName, Mode=TwoWay, UpdateSourceTrigger=PropertyChanged}"
-                          SelectionChanged="TranslateAPIBox_SelectionChanged" />
+                <ComboBox x:Name="ProfileBox" Style="{StaticResource FieldCombo}"
+                          SelectionChanged="ProfileBox_SelectionChanged" />
             </StackPanel>
 
             <StackPanel Margin="15,10,0,0">
                 <StackPanel VerticalAlignment="Center" Orientation="Horizontal">
                     <TextBlock Margin="2.5,0,0,5" VerticalAlignment="Center" Text="Target Language" />
                     <ui:Flyout x:Name="TargetLangInfoFlyout">
-                        <TextBlock Width="350" TextWrapping="Wrap">
-                            <Run FontWeight="DemiBold" TextDecorations="Underline" Text="&quot;There isn’t the target language I expect!&quot;" />
-                            <Run Text="&#x0A;You can directly edit the content of this combobox to customize the language, and it is recommended to follow the " />
-                            <Run FontWeight="Bold" Text="BCP 47 language tag." />
-                            <Run FontWeight="Bold" Text="&#x0A;&#x0A;Note:" />
-                            <Run Text=" Some of APIs (such as DeepL) needs another way to define target language, see their official docs for more details.&#x0A;No need to consider this for included target languages, since we've built in tag mappings. But if your expected language isn't in the list, keep this in mind." />
+                        <TextBlock Width="330" TextWrapping="Wrap">
+                            <Run FontWeight="DemiBold" TextDecorations="Underline" Text="Custom target language" />
+                            <Run Text="&#x0A;You can type any language name or " />
+                            <Run FontWeight="Bold" Text="BCP 47 language tag" />
+                            <Run Text=" directly (for example: zh-CN, en-US, ja-JP, or 简体中文)." />
                         </TextBlock>
                     </ui:Flyout>
                     <Button Style="{StaticResource InfoBtn}" Tag="TargetLangInfoFlyout"><ui:SymbolIcon Symbol="Info16" /></Button>

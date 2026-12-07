@@ -217,6 +217,38 @@ public sealed class OpenAIStreamingTests
         Assert.Contains("🔤 Current sentence. 🔤", stringInput, StringComparison.Ordinal);
     }
 
+    [Fact]
+    public async Task StrayMarkerEmojiIsStrippedInStreamingAndNonStreamingOutputs()
+    {
+        string sse = string.Join("\n", new[]
+        {
+            "data: {\"choices\":[{\"delta\":{\"content\":\"🔤 你好，\"},\"finish_reason\":null}]}",
+            "",
+            "data: {\"choices\":[{\"delta\":{\"content\":\"世界！🔤\"},\"finish_reason\":\"stop\"}]}",
+            "",
+            "data: [DONE]",
+            ""
+        });
+
+        using var stream = new ChunkedReadStream(Encoding.UTF8.GetBytes(sse), maxBytesPerRead: 4);
+        var updates = new List<TranslationUpdate>();
+        await foreach (var update in TranslateAPI.ParseOpenAIChatCompletionsStreamAsync(stream))
+            updates.Add(update);
+
+        string streamed = string.Concat(updates.Where(u => u.Kind == TranslationUpdateKind.Text).Select(u => u.Text));
+        Assert.Equal(" 你好，世界！", streamed);
+
+        string okJson = """
+        {
+          "status": "completed",
+          "output": [{ "type": "message", "content": [{ "type": "output_text", "text": "🔤 翻译结果 🔤" }] }]
+        }
+        """;
+        var parsed = TranslateAPI.ParseOpenAIResponsesBody(okJson);
+        Assert.Equal(TranslationUpdateKind.Completed, parsed.Kind);
+        Assert.Equal("翻译结果", parsed.Text);
+    }
+
     private sealed class ChunkedReadStream : Stream
     {
         private readonly byte[] buffer;
