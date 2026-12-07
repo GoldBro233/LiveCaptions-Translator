@@ -189,7 +189,13 @@ public sealed class CaptionSentenceTracker
         return TextUtil.isCJChar(shorter[^1]) || TextUtil.isCJChar(nextChar) || !char.IsLetterOrDigit(nextChar) || shorter.Length >= 3;
     }
 
-    private static void SplitRanges(ReadOnlySpan<char> full, List<(int Start, int Length)> output)
+    private static void SplitRanges(ReadOnlySpan<char> full, List<(int Start, int Length)> output) =>
+        SplitSentencesCore(full, output, softSplit: true);
+
+    internal static void SplitHardSentenceRanges(ReadOnlySpan<char> full, List<(int Start, int Length)> output) =>
+        SplitSentencesCore(full, output, softSplit: false);
+
+    private static void SplitSentencesCore(ReadOnlySpan<char> full, List<(int Start, int Length)> output, bool softSplit)
     {
         int offset = 0, end = full.Length;
         while (offset < end && char.IsWhiteSpace(full[offset])) offset++;
@@ -214,7 +220,15 @@ public sealed class CaptionSentenceTracker
                 }
                 search = clusterEnd;
             }
-            AppendTrimmedWithSoftSplits(full, offset, segEnd, output);
+            if (softSplit)
+                AppendTrimmedWithSoftSplits(full, offset, segEnd, output);
+            else
+            {
+                int s = offset, e = segEnd;
+                while (s < e && char.IsWhiteSpace(full[s])) s++;
+                while (e > s && char.IsWhiteSpace(full[e - 1])) e--;
+                if (s < e) output.Add((s, e - s));
+            }
             offset = segEnd;
             while (offset < end && char.IsWhiteSpace(full[offset])) offset++;
         }

@@ -153,7 +153,7 @@ public partial class SettingPage : Page
         if (Translator.Setting.DisplaySentences > Translator.Setting.NumContexts)
             Translator.Setting.NumContexts = Translator.Setting.DisplaySentences;
         Translator.Caption.OnPropertyChanged("DisplayLogCards");
-        Translator.Caption.OnPropertyChanged("OverlayPreviousTranslation");
+        Translator.Caption.NotifyOverlayChanged();
     }
 
     private void Info_MouseEnter(object sender, MouseEventArgs e) => FindFlyout(sender)?.Show();

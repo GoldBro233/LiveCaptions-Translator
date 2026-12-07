@@ -107,6 +107,38 @@ public sealed class HistoryAndContextTests
     }
 
     [Fact]
+    public void OverlayTranslationSplitsMultiSentenceLiveTextAndPromotesLatestWhenWaitingForNext()
+    {
+        var caption = Caption.GetInstance();
+        caption.ClearContexts();
+        try
+        {
+            var sessionId = Guid.NewGuid();
+            caption.UpsertContext(MakeEntry(1, sessionId, sentenceId: 1, "First.", "第一句。"));
+            caption.UpsertContext(MakeEntry(2, sessionId, sentenceId: 2, "Second.", "第二句。"));
+
+            // Sentence 3 just started and has no translation yet: sentence 2 stays highlighted as Current while sentence 1 is dimmed.
+            caption.SetCurrentDisplaySentence(sessionId, 3);
+            caption.OverlayCurrentTranslation = "";
+            var (prevWaiting, currWaiting) = caption.ComputeOverlayTranslationParts(displaySentences: 2);
+            Assert.Equal("第一句。", prevWaiting);
+            Assert.Equal("第二句。", currWaiting);
+
+            // Live translation for sentence 3 arrives with multiple Chinese sentences (including decimal 3.14):
+            // earlier sentence joins dimmed Previous; only the latest sentence stays highlighted in Current.
+            caption.OverlayCurrentTranslation = "圆周率是 3.14。正在说最新的这一句";
+            var (prevLive, currLive) = caption.ComputeOverlayTranslationParts(displaySentences: 2);
+            Assert.Equal("第一句。第二句。圆周率是 3.14。", prevLive);
+            Assert.Equal("正在说最新的这一句", currLive);
+        }
+        finally
+        {
+            caption.OverlayCurrentTranslation = "";
+            caption.ClearContexts();
+        }
+    }
+
+    [Fact]
     public void LoadsLegacySettingJsonWithDefaultsAndNormalizedOpenAIBaseUrl()
     {
         string tempJson = Path.Combine(Path.GetTempPath(), $"lct_setting_{Guid.NewGuid():N}.json");

@@ -27,7 +27,9 @@ public class Caption : INotifyPropertyChanged
     public IEnumerable<TranslationHistoryEntry> DisplayLogCards =>
         GetPreviousContexts(Translator.Setting.DisplaySentences, excludeCurrentDisplayed: true).Reverse();
     public string OverlayPreviousTranslation =>
-        GetPreviousText(Translator.Setting.DisplaySentences, TextType.Translation, excludeCurrentDisplayed: true);
+        ComputeOverlayTranslationParts(Translator.Setting.DisplaySentences).Previous;
+    public string OverlayDisplayCurrentTranslation =>
+        ComputeOverlayTranslationParts(Translator.Setting.DisplaySentences).Current;
 
     public string DisplayOriginalCaption { get; set => Set(ref field, value); } = "";
     public string DisplayTranslatedCaption { get; set => Set(ref field, value); } = "";
@@ -35,7 +37,16 @@ public class Caption : INotifyPropertyChanged
     public string OverlayPreviousOriginal { get; set => Set(ref field, value); } = "";
     public string OverlayCurrentOriginal { get; set => Set(ref field, value); } = " ";
     public string OverlayNoticePrefix { get; set => Set(ref field, value); } = "";
-    public string OverlayCurrentTranslation { get; set => Set(ref field, value); } = " ";
+    public string OverlayCurrentTranslation
+    {
+        get;
+        set
+        {
+            field = value;
+            OnPropertyChanged();
+            NotifyOverlayChanged();
+        }
+    } = " ";
     public bool IsTranslationProvisional
     {
         get;
@@ -114,10 +125,59 @@ public class Caption : INotifyPropertyChanged
         NotifyHistoryChanged();
     }
 
-    public string GetPreviousText(int count, TextType textType, bool excludeCurrentDisplayed = false)
+    public string GetPreviousText(int count, TextType textType, bool excludeCurrentDisplayed = false) =>
+        FormatEntriesText(GetPreviousContexts(count, excludeCurrentDisplayed), textType);
+
+    public (string Previous, string Current) ComputeOverlayTranslationParts(int displaySentences)
+    {
+        string live = OverlayCurrentTranslation.Trim();
+        if (live.Length > 0)
+        {
+            string prevFromCtx = GetPreviousText(displaySentences, TextType.Translation, excludeCurrentDisplayed: true);
+            var (earlierOfLive, lastOfLive) = SplitLastSentence(live);
+            return (CombineTranslationPrefix(prevFromCtx, earlierOfLive), lastOfLive);
+        }
+
+        var recent = GetPreviousContexts(displaySentences, excludeCurrentDisplayed: true).ToArray();
+        if (recent.Length == 0)
+            return ("", "");
+
+        string prevFromEarlier = recent.Length > 1
+            ? FormatEntriesText(recent[..^1], TextType.Translation)
+            : "";
+        string latestText = RegexPatterns.NoticePrefix().Replace(recent[^1].TranslatedText, "").Trim();
+        var (earlierOfLatest, lastOfLatest) = SplitLastSentence(latestText);
+        return (CombineTranslationPrefix(prevFromEarlier, earlierOfLatest), lastOfLatest);
+    }
+
+    internal static (string Earlier, string Last) SplitLastSentence(string text)
+    {
+        if (string.IsNullOrWhiteSpace(text))
+            return ("", "");
+        var ranges = new List<(int Start, int Length)>(4);
+        CaptionSentenceTracker.SplitHardSentenceRanges(text.AsSpan(), ranges);
+        if (ranges.Count <= 1)
+            return ("", text.Trim());
+
+        var (lastStart, lastLen) = ranges[^1];
+        string earlier = text[..lastStart].TrimEnd();
+        string last = text.Substring(lastStart, lastLen);
+        if (earlier.Length > 0 && earlier[^1] < 0x80)
+            earlier += " ";
+        return (earlier, last);
+    }
+
+    private static string CombineTranslationPrefix(string a, string b)
+    {
+        if (a.Length == 0) return b;
+        if (b.Length == 0) return a;
+        return a + b;
+    }
+
+    private static string FormatEntriesText(IEnumerable<TranslationHistoryEntry> entries, TextType textType)
     {
         var sb = new StringBuilder();
-        foreach (var entry in GetPreviousContexts(count, excludeCurrentDisplayed))
+        foreach (var entry in entries)
         {
             string current = RegexPatterns.NoticePrefix().Replace(
                 textType == TextType.Caption ? entry.SourceText : entry.TranslatedText, "");
@@ -157,10 +217,16 @@ public class Caption : INotifyPropertyChanged
         }
     }
 
+    public void NotifyOverlayChanged()
+    {
+        OnPropertyChanged(nameof(OverlayPreviousTranslation));
+        OnPropertyChanged(nameof(OverlayDisplayCurrentTranslation));
+    }
+
     private void NotifyHistoryChanged()
     {
         OnPropertyChanged(nameof(DisplayLogCards));
-        OnPropertyChanged(nameof(OverlayPreviousTranslation));
+        NotifyOverlayChanged();
     }
 
     public void OnPropertyChanged([CallerMemberName] string propName = "") =>

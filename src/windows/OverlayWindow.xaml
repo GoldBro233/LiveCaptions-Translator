@@ -45,7 +45,7 @@
                 <ui:Card x:Name="TranslatedCaptionCard" Grid.Row="0" Style="{StaticResource OverlayCard}">
                     <local:StrokeDecorator x:Name="TranslatedCaptionDecorator" Stroke="Black" StrokeThickness="0">
                         <TextBlock x:Name="TranslatedCaption" FontSize="18" Style="{StaticResource CaptionBlock}">
-                            <Run x:Name="PreviousTranslationRun" Text="{Binding OverlayPreviousTranslation, Mode=OneWay}" /><Run x:Name="NoticePrefixRun" Text="{Binding OverlayNoticePrefix, Mode=OneWay}" FontFamily="Consolas" /><Run x:Name="CurrentTranslationRun" Text="{Binding OverlayCurrentTranslation, Mode=OneWay}" />
+                            <Run x:Name="PreviousTranslationRun" Text="{Binding OverlayPreviousTranslation, Mode=OneWay}" /><Run x:Name="NoticePrefixRun" Text="{Binding OverlayNoticePrefix, Mode=OneWay}" FontFamily="Consolas" /><Run x:Name="CurrentTranslationRun" Text="{Binding OverlayDisplayCurrentTranslation, Mode=OneWay}" />
                         </TextBlock>
                     </local:StrokeDecorator>
                 </ui:Card>
