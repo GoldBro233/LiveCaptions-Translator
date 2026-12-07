@@ -1,3 +1,4 @@
+using System.Buffers;
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
 using System.Text;
@@ -10,18 +11,11 @@ public class Caption : INotifyPropertyChanged
 {
     public const int MAX_CONTEXTS = 10;
 
+    private static readonly SearchValues<string> ErrorMarkers = SearchValues.Create(["[ERROR]", "[WARNING]"], StringComparison.Ordinal);
     private static Caption? instance;
-    private readonly object contextsLock = new();
+    private readonly Lock contextsLock = new();
     private readonly List<TranslationHistoryEntry> contexts = new(MAX_CONTEXTS);
 
-    private string displayOriginalCaption = "";
-    private string displayTranslatedCaption = "";
-    private string overlayOriginalCaption = " ";
-    private string overlayPreviousOriginal = "";
-    private string overlayCurrentOriginal = " ";
-    private string overlayCurrentTranslation = " ";
-    private string overlayNoticePrefix = "";
-    private bool isTranslationProvisional;
     private Guid? currentDisplaySessionId;
     private long? currentDisplaySentenceId;
 
@@ -35,32 +29,31 @@ public class Caption : INotifyPropertyChanged
     public string OverlayPreviousTranslation =>
         GetPreviousText(Translator.Setting.DisplaySentences, TextType.Translation, excludeCurrentDisplayed: true);
 
-    public string DisplayOriginalCaption { get => displayOriginalCaption; set => Set(ref displayOriginalCaption, value); }
-    public string DisplayTranslatedCaption { get => displayTranslatedCaption; set => Set(ref displayTranslatedCaption, value); }
-    public string OverlayOriginalCaption { get => overlayOriginalCaption; set => Set(ref overlayOriginalCaption, value); }
-    public string OverlayPreviousOriginal { get => overlayPreviousOriginal; set => Set(ref overlayPreviousOriginal, value); }
-    public string OverlayCurrentOriginal { get => overlayCurrentOriginal; set => Set(ref overlayCurrentOriginal, value); }
-    public string OverlayNoticePrefix { get => overlayNoticePrefix; set => Set(ref overlayNoticePrefix, value); }
-    public string OverlayCurrentTranslation { get => overlayCurrentTranslation; set => Set(ref overlayCurrentTranslation, value); }
+    public string DisplayOriginalCaption { get; set => Set(ref field, value); } = "";
+    public string DisplayTranslatedCaption { get; set => Set(ref field, value); } = "";
+    public string OverlayOriginalCaption { get; set => Set(ref field, value); } = " ";
+    public string OverlayPreviousOriginal { get; set => Set(ref field, value); } = "";
+    public string OverlayCurrentOriginal { get; set => Set(ref field, value); } = " ";
+    public string OverlayNoticePrefix { get; set => Set(ref field, value); } = "";
+    public string OverlayCurrentTranslation { get; set => Set(ref field, value); } = " ";
     public bool IsTranslationProvisional
     {
-        get => isTranslationProvisional;
-        set { if (isTranslationProvisional != value) Set(ref isTranslationProvisional, value); }
+        get;
+        set { if (field != value) Set(ref field, value); }
     }
 
     private Caption() { }
     public static Caption GetInstance() => instance ??= new Caption();
 
-    private void Set<T>(ref T field, T value, [CallerMemberName] string propName = "")
+    private void Set<T>(ref T backingField, T value, [CallerMemberName] string propName = "")
     {
-        field = value;
+        backingField = value;
         OnPropertyChanged(propName);
     }
 
     private IEnumerable<TranslationHistoryEntry> ValidContextsLocked() =>
         contexts.Where(e => !string.Equals(e.TranslatedText, "N/A", StringComparison.Ordinal) &&
-            !e.TranslatedText.Contains("[ERROR]", StringComparison.Ordinal) &&
-            !e.TranslatedText.Contains("[WARNING]", StringComparison.Ordinal));
+            e.TranslatedText.AsSpan().IndexOfAny(ErrorMarkers) < 0);
 
     public IReadOnlyList<TranslationContext> GetAwareContextSnapshot(
         int count, Guid? sessionId = null, long? beforeSentenceId = null)

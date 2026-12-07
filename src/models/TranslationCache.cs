@@ -8,7 +8,7 @@ public sealed class TranslationCache(
     public const int Capacity = 64;
     public static readonly TimeSpan EntryLifetime = TimeSpan.FromMinutes(10);
 
-    private readonly object sync = new();
+    private readonly Lock sync = new();
     private readonly Dictionary<string, CacheEntry> entries = new(capacity, StringComparer.Ordinal);
     private readonly LinkedList<string> order = new();
     private readonly int maxEntries = Math.Max(1, capacity);

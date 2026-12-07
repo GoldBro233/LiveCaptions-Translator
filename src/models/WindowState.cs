@@ -12,9 +12,9 @@ public abstract class WindowStateBase : INotifyPropertyChanged
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    protected void Set<T>(ref T field, T value, [CallerMemberName] string propName = "")
+    protected void Set<T>(ref T backingField, T value, [CallerMemberName] string propName = "")
     {
-        field = value;
+        backingField = value;
         OnPropertyChanged(propName);
     }
 
@@ -27,36 +27,21 @@ public abstract class WindowStateBase : INotifyPropertyChanged
 
 public class MainWindowState : WindowStateBase
 {
-    private bool topmost = true;
-    private bool captionLogEnabled;
-    private bool latencyShow;
-    private int originalFontSize = 15;
-    private int translatedFontSize = 18;
-
-    public bool Topmost { get => topmost; set => Set(ref topmost, value); }
-    public bool CaptionLogEnabled { get => captionLogEnabled; set => Set(ref captionLogEnabled, value); }
-    public bool LatencyShow { get => latencyShow; set => Set(ref latencyShow, value); }
-    public int OriginalFontSize { get => originalFontSize; set => Set(ref originalFontSize, value); }
-    public int TranslatedFontSize { get => translatedFontSize; set => Set(ref translatedFontSize, value); }
+    public bool Topmost { get; set => Set(ref field, value); } = true;
+    public bool CaptionLogEnabled { get; set => Set(ref field, value); }
+    public bool LatencyShow { get; set => Set(ref field, value); }
+    public int OriginalFontSize { get; set => Set(ref field, value); } = 15;
+    public int TranslatedFontSize { get; set => Set(ref field, value); } = 18;
 }
 
 public class OverlayWindowState : WindowStateBase
 {
-    private int fontSize = 15;
-    private Color fontColor = Color.White;
-    private FontBold fontBold = FontBold.None;
-    private double fontStroke;
-    private Color backgroundColor = Color.Black;
-    private int opacity = 150;
-    private CaptionVisible onlyMode = CaptionVisible.Both;
-    private CaptionLocation switchMode = CaptionLocation.TranslationTop;
-
-    public int FontSize { get => fontSize; set => Set(ref fontSize, value); }
-    public Color FontColor { get => fontColor; set => Set(ref fontColor, value); }
-    public FontBold FontBold { get => fontBold; set => Set(ref fontBold, value); }
-    public double FontStroke { get => fontStroke; set => Set(ref fontStroke, value); }
-    public Color BackgroundColor { get => backgroundColor; set => Set(ref backgroundColor, value); }
-    public int Opacity { get => opacity; set => Set(ref opacity, value); }
-    public CaptionVisible OnlyMode { get => onlyMode; set => Set(ref onlyMode, value); }
-    public CaptionLocation SwitchMode { get => switchMode; set => Set(ref switchMode, value); }
-}
+    public int FontSize { get; set => Set(ref field, value); } = 15;
+    public Color FontColor { get; set => Set(ref field, value); } = Color.White;
+    public FontBold FontBold { get; set => Set(ref field, value); } = FontBold.None;
+    public double FontStroke { get; set => Set(ref field, value); }
+    public Color BackgroundColor { get; set => Set(ref field, value); } = Color.Black;
+    public int Opacity { get; set => Set(ref field, value); } = 150;
+    public CaptionVisible OnlyMode { get; set => Set(ref field, value); } = CaptionVisible.Both;
+    public CaptionLocation SwitchMode { get; set => Set(ref field, value); } = CaptionLocation.TranslationTop;
+}

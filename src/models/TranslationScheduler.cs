@@ -24,7 +24,7 @@ internal sealed class TranslationScheduler
     private static readonly SearchValues<char> ClauseSearch = SearchValues.Create(",，、;；—");
     private static readonly char[] NeutralTrailing = ".。,，、;；—".ToCharArray();
 
-    private readonly object stateLock = new();
+    private readonly Lock stateLock = new();
     private readonly Dictionary<long, PendingCaption> pending = new();
     private readonly Dictionary<long, TrackedSentence> tracked = new();
     private readonly Dictionary<long, int> displayedRevisions = new();

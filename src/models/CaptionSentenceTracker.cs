@@ -1,4 +1,5 @@
 using System.Buffers;
+using System.Collections.Frozen;
 using System.Text;
 
 using LiveCaptionsTranslator.utils;
@@ -16,6 +17,11 @@ public sealed class CaptionSentenceTracker
     private static readonly SearchValues<char> ClauseSearch = SearchValues.Create(",，、;；—");
     private static readonly SearchValues<char> AsciiClauseSearch = SearchValues.Create(",;");
     private static readonly SearchValues<char> TrailingPunctSearch = SearchValues.Create(".?!。？！,，、;；—");
+    private static readonly FrozenSet<string> TitleAbbrs = FrozenSet.Create(
+        StringComparer.OrdinalIgnoreCase,
+        "Mr", "Mrs", "Ms", "Dr", "Prof", "Sr", "Jr", "St", "vs", "Fig", "No", "Rev", "Vol", "Eq", "approx");
+    private static readonly FrozenSet<string> MidSentenceAbbrs = FrozenSet.Create(
+        StringComparer.OrdinalIgnoreCase, "etc", "Inc", "Ltd", "Corp");
 
     private readonly List<TrackedSentence> previous = new();
     private readonly List<TrackedSentence> nextBuffer = new();
@@ -275,34 +281,13 @@ public sealed class CaptionSentenceTracker
         if (wordStart > segStart && char.IsLetterOrDigit(full[wordStart - 1])) return false;
 
         var word = full[wordStart..eosIdx];
-        // Titles / prefixes that are always followed by a name or number
-        if (word.Equals("Mr", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("Mrs", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("Ms", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("Dr", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("Prof", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("Sr", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("Jr", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("St", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("vs", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("Fig", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("No", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("Rev", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("Vol", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("Eq", StringComparison.OrdinalIgnoreCase) ||
-            word.Equals("approx", StringComparison.OrdinalIgnoreCase))
+        if (TitleAbbrs.GetAlternateLookup<ReadOnlySpan<char>>().Contains(word))
             return true;
 
         // "etc." / "Inc." / "Ltd." can end a sentence before a capitalized new sentence,
         // but stay mid-sentence if followed by lowercase/comma.
-        if (hasFollowingText && !char.IsUpper(nextNonWs) &&
-            (word.Equals("etc", StringComparison.OrdinalIgnoreCase) ||
-             word.Equals("Inc", StringComparison.OrdinalIgnoreCase) ||
-             word.Equals("Ltd", StringComparison.OrdinalIgnoreCase) ||
-             word.Equals("Corp", StringComparison.OrdinalIgnoreCase)))
-            return true;
-
-        return false;
+        return hasFollowingText && !char.IsUpper(nextNonWs) &&
+            MidSentenceAbbrs.GetAlternateLookup<ReadOnlySpan<char>>().Contains(word);
     }
 
     private static void AppendTrimmedWithSoftSplits(ReadOnlySpan<char> full, int start, int end, List<(int Start, int Length)> output)

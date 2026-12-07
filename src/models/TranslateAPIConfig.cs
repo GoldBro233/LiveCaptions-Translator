@@ -18,9 +18,9 @@ public class TranslateAPIConfig : INotifyPropertyChanged
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    protected void Set<T>(ref T field, T value, [CallerMemberName] string propName = "")
+    protected void Set<T>(ref T backingField, T value, [CallerMemberName] string propName = "")
     {
-        field = value;
+        backingField = value;
         OnPropertyChanged(propName);
     }
 
@@ -39,22 +39,18 @@ public class BaseLLMConfig : TranslateAPIConfig
         public string content { get; set; } = "";
     }
 
-    private string modelName = "";
-    private double temperature = 1.0;
-
-    public string ModelName { get => modelName; set => Set(ref modelName, value); }
-    public double Temperature { get => temperature; set => Set(ref temperature, value); }
+    public string ModelName { get; set => Set(ref field, value); } = "";
+    public double Temperature { get; set => Set(ref field, value); } = 1.0;
 }
 
 public class OpenAIConfig : BaseLLMConfig
 {
-    private string apiKey = "", apiUrl = "", protocol = "ChatCompletions";
-    private bool stream;
+    private string apiUrl = "";
 
-    public string ApiKey { get => apiKey; set => Set(ref apiKey, value); }
+    public string ApiKey { get; set => Set(ref field, value); } = "";
     public string ApiUrl { get => apiUrl; set => Set(ref apiUrl, value); }
-    public string Protocol { get => protocol; set => Set(ref protocol, value); }
-    public bool Stream { get => stream; set => Set(ref stream, value); }
+    public string Protocol { get; set => Set(ref field, value); } = "ChatCompletions";
+    public bool Stream { get; set => Set(ref field, value); }
 
     internal void SetApiUrlSilently(string value) => apiUrl = value;
 }

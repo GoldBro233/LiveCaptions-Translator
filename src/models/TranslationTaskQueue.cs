@@ -14,7 +14,7 @@ public sealed record TranslationTaskUpdate(
 
 public sealed class TranslationTaskQueue
 {
-    private readonly object sync = new();
+    private readonly Lock sync = new();
     private readonly Dictionary<(Guid, long), Work> latest = new();
     private readonly Dictionary<string, Shared> inFlight = new(StringComparer.Ordinal);
     private readonly TranslationCache cache;

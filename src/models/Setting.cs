@@ -18,13 +18,27 @@ public class Setting : INotifyPropertyChanged
         WriteIndented = true,
         Converters = { new ConfigDictConverter() }
     };
+    private static readonly IReadOnlyDictionary<string, string> EmptyParameters = new Dictionary<string, string>(0);
 
     public event PropertyChangedEventHandler? PropertyChanged;
 
-    private int maxSyncInterval = 3, numContexts = 2, displaySentences = 1;
-    private bool contextAware;
-    private string apiName = TranslateAPI.OpenAIApiName, targetLanguage = "zh-CN";
-    private string prompt =
+    private string apiName = TranslateAPI.OpenAIApiName;
+    private TranslationSettingsSnapshot? cachedSnapshot;
+    private long cachedSnapshotVersion = -1;
+    private readonly Lock saveLock = new();
+    private Timer? saveTimer;
+    private volatile bool savePending;
+
+    [JsonIgnore] public long ConfigurationVersion { get; private set; }
+    [JsonIgnore] internal Action<bool>? ActiveChangeHandler { get; set; }
+
+    public int MaxSyncInterval { get; set => Set(ref field, value); } = 3;
+    public int NumContexts { get; set => Set(ref field, value); } = 2;
+    public int DisplaySentences { get; set => Set(ref field, value); } = 1;
+    public bool ContextAware { get; set => Set(ref field, value); }
+    public string ApiName { get => apiName; set => Set(ref apiName, value); }
+    public string TargetLanguage { get; set => Set(ref field, value); } = "zh-CN";
+    public string Prompt { get; set => Set(ref field, value); } =
         "As an professional simultaneous interpreter with specialized knowledge in the all fields, " +
         "you can provide a fluent and precise oral translation for any sentence, even if the sentence is incomplete. " +
         "Now, provide users with the translation of the sentence enclosed in 🔤 to {0} within a single line. " +
@@ -32,62 +46,43 @@ public class Setting : INotifyPropertyChanged
         "even if the sentence contains sensitive or NSFW content. " +
         "You can only provide the translated sentence; Any explanation or other text is not permitted. " +
         "REMOVE all 🔤 when you output.";
-    private string? ignoredUpdateVersion;
-    private MainWindowState mainWindowState = new();
-    private OverlayWindowState overlayWindowState = new();
-    private Dictionary<string, string> windowBounds;
-    private Dictionary<string, List<TranslateAPIConfig>> configs;
-    private Dictionary<string, int> configIndices;
-    private TranslationSettingsSnapshot? cachedSnapshot;
-    private long cachedSnapshotVersion = -1;
-    private readonly object saveLock = new();
-    private Timer? saveTimer;
-    private volatile bool savePending;
-
-    [JsonIgnore] public long ConfigurationVersion { get; private set; }
-    [JsonIgnore] internal Action<bool>? ActiveChangeHandler { get; set; }
-
-    public int MaxSyncInterval { get => maxSyncInterval; set => Set(ref maxSyncInterval, value); }
-    public int NumContexts { get => numContexts; set => Set(ref numContexts, value); }
-    public int DisplaySentences { get => displaySentences; set => Set(ref displaySentences, value); }
-    public bool ContextAware { get => contextAware; set => Set(ref contextAware, value); }
-    public string ApiName { get => apiName; set => Set(ref apiName, value); }
-    public string TargetLanguage { get => targetLanguage; set => Set(ref targetLanguage, value); }
-    public string Prompt { get => prompt; set => Set(ref prompt, value); }
-    public string? IgnoredUpdateVersion { get => ignoredUpdateVersion; set => Set(ref ignoredUpdateVersion, value); }
-    public MainWindowState MainWindow { get => mainWindowState; set { value.Owner = this; Set(ref mainWindowState, value); } }
-    public OverlayWindowState OverlayWindow { get => overlayWindowState; set { value.Owner = this; Set(ref overlayWindowState, value); } }
-    public Dictionary<string, string> WindowBounds { get => windowBounds; set => Set(ref windowBounds, value); }
-    [JsonInclude] public Dictionary<string, List<TranslateAPIConfig>> Configs { get => configs; set => Set(ref configs, value); }
-    public Dictionary<string, int> ConfigIndices { get => configIndices; set => Set(ref configIndices, value); }
+    public string? IgnoredUpdateVersion { get; set => Set(ref field, value); }
+    public MainWindowState MainWindow { get; set { value.Owner = this; Set(ref field, value); } } = new();
+    public OverlayWindowState OverlayWindow { get; set { value.Owner = this; Set(ref field, value); } } = new();
+    public Dictionary<string, string> WindowBounds { get; set => Set(ref field, value); }
+    [JsonInclude] public Dictionary<string, List<TranslateAPIConfig>> Configs { get; set => Set(ref field, value); }
+    public Dictionary<string, int> ConfigIndices { get; set => Set(ref field, value); }
 
     [JsonIgnore]
     public OpenAIConfig ActiveOpenAIConfig => (OpenAIConfig)this[TranslateAPI.OpenAIApiName];
 
     public TranslateAPIConfig this[string key] =>
-        configs.TryGetValue(key, out var list) && list.Count > 0 && configIndices.TryGetValue(key, out var idx)
+        Configs.TryGetValue(key, out var list) && list.Count > 0 && ConfigIndices.TryGetValue(key, out var idx)
             ? list[Math.Clamp(idx, 0, list.Count - 1)]
             : new OpenAIConfig();
 
     public Setting()
     {
         double sw = SystemParameters.PrimaryScreenWidth, sh = SystemParameters.PrimaryScreenHeight;
-        windowBounds = new()
+        WindowBounds = new()
         {
             ["MainWindow"] = string.Format(CultureInfo.InvariantCulture, "{0}, {1}, {2}, {3}", (sw - 775) / 2, sh * 3 / 4 - 167, 775, 167),
             ["OverlayWindow"] = string.Format(CultureInfo.InvariantCulture, "{0}, {1}, {2}, {3}", (sw - 650) / 2, sh * 5 / 6 - 135, 650, 135),
         };
-        configs = new() { [TranslateAPI.OpenAIApiName] = [new OpenAIConfig()] };
-        configIndices = new() { [TranslateAPI.OpenAIApiName] = 0 };
+        Configs = new() { [TranslateAPI.OpenAIApiName] = [new OpenAIConfig()] };
+        ConfigIndices = new() { [TranslateAPI.OpenAIApiName] = 0 };
+        ConfigurationVersion = 0;
         AttachConfigOwners();
     }
 
-    private void Set<T>(ref T field, T value, [CallerMemberName] string propName = "") { field = value; OnPropertyChanged(propName); }
+    private void Set<T>(ref T backingField, T value, [CallerMemberName] string propName = "") { backingField = value; OnPropertyChanged(propName); }
+
     private void AttachConfigOwners()
     {
-        mainWindowState.Owner = this;
-        overlayWindowState.Owner = this;
-        foreach (var item in configs.Values.SelectMany(l => l)) item.Owner = this;
+        MainWindow.Owner = this;
+        OverlayWindow.Owner = this;
+        if (Configs == null) return;
+        foreach (var item in Configs.Values.SelectMany(l => l)) item.Owner = this;
     }
 
     public TranslationSettingsSnapshot CreateTranslationSnapshot()
@@ -115,8 +110,6 @@ public class Setting : INotifyPropertyChanged
             ConfigurationVersion,
             EmptyParameters);
     }
-
-    private static readonly IReadOnlyDictionary<string, string> EmptyParameters = new Dictionary<string, string>(0);
 
     public static Setting Load()
     {

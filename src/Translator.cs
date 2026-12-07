@@ -10,7 +10,7 @@ namespace LiveCaptionsTranslator;
 
 public static class Translator
 {
-    private static readonly object uiDisplayLock = new();
+    private static readonly Lock uiDisplayLock = new();
     private static readonly CaptionSentenceTracker sentenceTracker = new();
     private static readonly TranslationScheduler scheduler = new();
     private static readonly TranslationTaskQueue taskQueue = new();
