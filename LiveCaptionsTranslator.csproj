@@ -11,7 +11,7 @@
 		<PublishReadyToRun>false</PublishReadyToRun>
 		<PublishSingleFile>true</PublishSingleFile>
 		<SelfContained>false</SelfContained>
-		<IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+		<IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
 
 		<Title>LiveCaptions Translator</Title>
 		<Description>A real-time speech translation tool based on Windows LiveCaptions.</Description>
