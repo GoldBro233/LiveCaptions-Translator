@@ -31,6 +31,7 @@
                         </StackPanel.Resources>
                         <ui:Button x:Name="CaptionLogButton" Click="CaptionLogButton_Click" Icon="{ui:SymbolIcon History16}" ToolTip="Log Cards of Captions" Visibility="Collapsed" />
                         <ui:Button x:Name="LogOnlyButton" Click="LogOnlyButton_Click" Icon="{ui:SymbolIcon Pause16}" ToolTip="Pause Translation (Log Only)" />
+                        <ui:Button x:Name="OverlayClickThroughButton" Click="OverlayClickThroughButton_Click" Icon="{ui:SymbolIcon LockOpen16}" ToolTip="Lock Overlay Click-Through" Visibility="Collapsed" />
                         <ui:Button x:Name="OverlayModeButton" Click="OverlayModeButton_Click" Icon="{ui:SymbolIcon ClosedCaptionOff24}" ToolTip="Overlay Window" />
                         <ui:Button x:Name="TopmostButton" Click="TopmostButton_Click" Icon="{ui:SymbolIcon Pin16, Filled=True}" ToolTip="Always on Top" />
                     </StackPanel>

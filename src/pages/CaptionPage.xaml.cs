@@ -31,19 +31,19 @@ public partial class CaptionPage : Page
         ApplyFontSizes();
     }
 
-    private async void TextBlock_MouseLeftButtonDown(object sender, RoutedEventArgs e)
+    private void TextBlock_MouseLeftButtonDown(object sender, RoutedEventArgs e)
     {
-        if (sender is not TextBlock tb) return;
+        if (sender is not TextBlock tb || string.IsNullOrWhiteSpace(tb.Text)) return;
         try
         {
             Clipboard.SetText(tb.Text);
-            SnackbarHost.Show("Copied.", tb.Text, SnackbarType.Info, 100);
+            string preview = tb.Text.Length > 80 ? tb.Text[..80] + "..." : tb.Text;
+            SnackbarHost.Show("Copied.", preview, SnackbarType.Info, 100);
         }
         catch
         {
             SnackbarHost.Show("Copy Failed.", "", SnackbarType.Error, 100);
         }
-        await Task.Delay(500);
     }
 
     private void ApplyFontSizes()

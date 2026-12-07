@@ -14,6 +14,7 @@ public partial class HistoryPage : Page
     public const int MIN_HEIGHT = 300;
 
     private int currentPage = 1, searchPage = 1, maxPage = 1, maxRowPerPage = 30;
+    private CancellationTokenSource? searchDebounceCts;
     public string SearchText { get; set; } = "";
 
     public HistoryPage()
@@ -29,6 +30,9 @@ public partial class HistoryPage : Page
         };
         Unloaded += (_, _) =>
         {
+            searchDebounceCts?.Cancel();
+            searchDebounceCts?.Dispose();
+            searchDebounceCts = null;
             HistoryDataGrid.ItemsSource = null;
             Translator.TranslationLogged -= OnTranslationLogged;
         };
@@ -107,15 +111,48 @@ public partial class HistoryPage : Page
         }
         catch (Exception ex)
         {
-            SnackbarHost.Show("Save Failed.", $"File saved faild:{ex.Message}", SnackbarType.Error);
+            SnackbarHost.Show("Save Failed.", $"File save failed: {ex.Message}", SnackbarType.Error);
         }
     }
 
     private async void HistorySearchBox_QuerySubmitted(AutoSuggestBox sender, AutoSuggestBoxQuerySubmittedEventArgs args)
     {
+        searchDebounceCts?.Cancel();
+        await ApplySearchQueryAsync(sender.Text ?? "");
+    }
+
+    private async void HistorySearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
+    {
+        if (args.Reason == AutoSuggestionBoxTextChangeReason.ProgrammaticChange)
+        {
+            if (string.IsNullOrEmpty(sender.Text) && !string.IsNullOrEmpty(SearchText))
+            {
+                searchDebounceCts?.Cancel();
+                await ApplySearchQueryAsync("");
+            }
+            return;
+        }
+
+        if (args.Reason != AutoSuggestionBoxTextChangeReason.UserInput)
+            return;
+
+        searchDebounceCts?.Cancel();
+        searchDebounceCts?.Dispose();
+        var cts = searchDebounceCts = new CancellationTokenSource();
         string query = sender.Text ?? "";
+        try
+        {
+            await Task.Delay(250, cts.Token);
+            await ApplySearchQueryAsync(query);
+        }
+        catch (OperationCanceledException) { }
+    }
+
+    private async Task ApplySearchQueryAsync(string query)
+    {
         if (string.IsNullOrEmpty(query))
         {
+            if (string.IsNullOrEmpty(SearchText)) return;
             SearchText = "";
             currentPage = searchPage;
         }
@@ -126,16 +163,6 @@ public partial class HistoryPage : Page
             currentPage = 1;
         }
         await LoadHistory();
-    }
-
-    private async void HistorySearchBox_TextChanged(AutoSuggestBox sender, AutoSuggestBoxTextChangedEventArgs args)
-    {
-        if (args.Reason == AutoSuggestionBoxTextChangeReason.ProgrammaticChange && !string.IsNullOrEmpty(SearchText))
-        {
-            SearchText = "";
-            currentPage = searchPage;
-            await LoadHistory();
-        }
     }
 
     public async Task LoadHistory()

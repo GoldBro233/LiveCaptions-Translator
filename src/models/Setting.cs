@@ -55,8 +55,8 @@ public class Setting : INotifyPropertyChanged
     public string TargetLanguage { get => targetLanguage; set => Set(ref targetLanguage, value); }
     public string Prompt { get => prompt; set => Set(ref prompt, value); }
     public string? IgnoredUpdateVersion { get => ignoredUpdateVersion; set => Set(ref ignoredUpdateVersion, value); }
-    public MainWindowState MainWindow { get => mainWindowState; set => Set(ref mainWindowState, value); }
-    public OverlayWindowState OverlayWindow { get => overlayWindowState; set => Set(ref overlayWindowState, value); }
+    public MainWindowState MainWindow { get => mainWindowState; set { value.Owner = this; Set(ref mainWindowState, value); } }
+    public OverlayWindowState OverlayWindow { get => overlayWindowState; set { value.Owner = this; Set(ref overlayWindowState, value); } }
     public Dictionary<string, string> WindowBounds { get => windowBounds; set => Set(ref windowBounds, value); }
     [JsonInclude] public Dictionary<string, List<TranslateAPIConfig>> Configs { get => configs; set => Set(ref configs, value); }
     public Dictionary<string, int> ConfigIndices { get => configIndices; set => Set(ref configIndices, value); }
@@ -83,7 +83,12 @@ public class Setting : INotifyPropertyChanged
     }
 
     private void Set<T>(ref T field, T value, [CallerMemberName] string propName = "") { field = value; OnPropertyChanged(propName); }
-    private void AttachConfigOwners() { foreach (var item in configs.Values.SelectMany(l => l)) item.Owner = this; }
+    private void AttachConfigOwners()
+    {
+        mainWindowState.Owner = this;
+        overlayWindowState.Owner = this;
+        foreach (var item in configs.Values.SelectMany(l => l)) item.Owner = this;
+    }
 
     public TranslationSettingsSnapshot CreateTranslationSnapshot()
     {
@@ -156,6 +161,7 @@ public class Setting : INotifyPropertyChanged
 
     internal void ScheduleSave()
     {
+        if (ActiveChangeHandler == null) return;
         savePending = true;
         lock (saveLock)
         {

@@ -1,11 +1,15 @@
 using System.ComponentModel;
 using System.Runtime.CompilerServices;
+using System.Text.Json.Serialization;
 using LiveCaptionsTranslator.Utils;
 
 namespace LiveCaptionsTranslator.models;
 
 public abstract class WindowStateBase : INotifyPropertyChanged
 {
+    [JsonIgnore]
+    internal Setting? Owner { get; set; }
+
     public event PropertyChangedEventHandler? PropertyChanged;
 
     protected void Set<T>(ref T field, T value, [CallerMemberName] string propName = "")
@@ -17,7 +21,7 @@ public abstract class WindowStateBase : INotifyPropertyChanged
     public void OnPropertyChanged([CallerMemberName] string propName = "")
     {
         PropertyChanged?.Invoke(this, new PropertyChangedEventArgs(propName));
-        Translator.Setting?.ScheduleSave();
+        Owner?.ScheduleSave();
     }
 }
 
@@ -44,6 +48,8 @@ public class OverlayWindowState : WindowStateBase
     private double fontStroke;
     private Color backgroundColor = Color.Black;
     private int opacity = 150;
+    private CaptionVisible onlyMode = CaptionVisible.Both;
+    private CaptionLocation switchMode = CaptionLocation.TranslationTop;
 
     public int FontSize { get => fontSize; set => Set(ref fontSize, value); }
     public Color FontColor { get => fontColor; set => Set(ref fontColor, value); }
@@ -51,4 +57,6 @@ public class OverlayWindowState : WindowStateBase
     public double FontStroke { get => fontStroke; set => Set(ref fontStroke, value); }
     public Color BackgroundColor { get => backgroundColor; set => Set(ref backgroundColor, value); }
     public int Opacity { get => opacity; set => Set(ref opacity, value); }
+    public CaptionVisible OnlyMode { get => onlyMode; set => Set(ref onlyMode, value); }
+    public CaptionLocation SwitchMode { get => switchMode; set => Set(ref switchMode, value); }
 }

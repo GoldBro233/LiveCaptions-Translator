@@ -37,36 +37,80 @@ public partial class MainWindow : FluentWindow
 
     private static void RestoreWindowBounds(Window window, double defaultWidth, double defaultHeight, double heightFraction)
     {
-        double sw = SystemParameters.PrimaryScreenWidth, sh = SystemParameters.PrimaryScreenHeight;
-        var state = WindowHandler.LoadState(window, Translator.Setting);
-        if (state.Left <= 0 || state.Left >= sw || state.Top <= 0 || state.Top >= sh)
-            state = new Rect((sw - defaultWidth) / 2, sh * heightFraction - defaultHeight, defaultWidth, defaultHeight);
+        var virtualScreen = new Rect(
+            SystemParameters.VirtualScreenLeft,
+            SystemParameters.VirtualScreenTop,
+            SystemParameters.VirtualScreenWidth,
+            SystemParameters.VirtualScreenHeight);
+        var primaryScreen = new Rect(0, 0, SystemParameters.PrimaryScreenWidth, SystemParameters.PrimaryScreenHeight);
+        var state = ClampOrDefaultBounds(
+            WindowHandler.LoadState(window, Translator.Setting),
+            virtualScreen, primaryScreen, defaultWidth, defaultHeight, heightFraction);
         WindowHandler.RestoreState(window, state);
+    }
+
+    internal static Rect ClampOrDefaultBounds(
+        Rect state, Rect virtualScreen, Rect primaryScreen, double defaultWidth, double defaultHeight, double heightFraction)
+    {
+        bool visible = state.Width > 0 && state.Height > 0 &&
+            state.Right >= virtualScreen.Left + 60 &&
+            state.Left <= virtualScreen.Right - 60 &&
+            state.Bottom >= virtualScreen.Top + 40 &&
+            state.Top <= virtualScreen.Bottom - 40;
+        return visible
+            ? state
+            : new Rect(
+                primaryScreen.Left + (primaryScreen.Width - defaultWidth) / 2,
+                primaryScreen.Top + primaryScreen.Height * heightFraction - defaultHeight,
+                defaultWidth, defaultHeight);
     }
 
     private void TopmostButton_Click(object sender, RoutedEventArgs e) => ToggleTopmost(!Topmost);
 
     private void OverlayModeButton_Click(object sender, RoutedEventArgs e)
     {
-        var icon = (sender as Button)?.Icon as SymbolIcon;
         if (OverlayWindow == null)
         {
-            if (icon != null) { icon.Symbol = SymbolRegular.ClosedCaption24; icon.Filled = true; }
+            if (OverlayModeButton.Icon is SymbolIcon openIcon) { openIcon.Symbol = SymbolRegular.ClosedCaption24; openIcon.Filled = true; }
             OverlayWindow = new OverlayWindow();
             OverlayWindow.SizeChanged += (_, _) => WindowHandler.SaveState(OverlayWindow, Translator.Setting);
             OverlayWindow.LocationChanged += (_, _) => WindowHandler.SaveState(OverlayWindow, Translator.Setting);
+            OverlayWindow.ClickThroughChanged += UpdateOverlayClickThroughButton;
+            OverlayWindow.Closed += (_, _) =>
+            {
+                OverlayWindow = null;
+                OverlayClickThroughButton.Visibility = Visibility.Collapsed;
+                UpdateOverlayClickThroughButton(false);
+                if (OverlayModeButton.Icon is SymbolIcon closeIcon)
+                {
+                    closeIcon.Symbol = SymbolRegular.ClosedCaptionOff24;
+                    closeIcon.Filled = false;
+                }
+            };
             RestoreWindowBounds(OverlayWindow, 650, 135, 5.0 / 6.0);
             OverlayWindow.Show();
+            OverlayClickThroughButton.Visibility = Visibility.Visible;
+            UpdateOverlayClickThroughButton(false);
             return;
         }
 
-        if (icon != null) { icon.Symbol = SymbolRegular.ClosedCaptionOff24; icon.Filled = false; }
-        if (OverlayWindow.OnlyMode == CaptionVisible.TranslationOnly)
-            OverlayWindow.OnlyMode = CaptionVisible.SubtitleOnly;
-        if (OverlayWindow.OnlyMode == CaptionVisible.SubtitleOnly)
-            OverlayWindow.OnlyMode = CaptionVisible.Both;
         OverlayWindow.Close();
-        OverlayWindow = null;
+    }
+
+    private void OverlayClickThroughButton_Click(object sender, RoutedEventArgs e)
+    {
+        if (OverlayWindow == null) return;
+        OverlayWindow.SetClickThrough(!OverlayWindow.IsClickThrough);
+    }
+
+    private void UpdateOverlayClickThroughButton(bool clickThrough)
+    {
+        if (OverlayClickThroughButton.Icon is SymbolIcon icon)
+        {
+            icon.Symbol = clickThrough ? SymbolRegular.LockClosed16 : SymbolRegular.LockOpen16;
+            icon.Filled = clickThrough;
+        }
+        OverlayClickThroughButton.ToolTip = clickThrough ? "Unlock Overlay Click-Through" : "Lock Overlay Click-Through";
     }
 
     private void LogOnlyButton_Click(object sender, RoutedEventArgs e)

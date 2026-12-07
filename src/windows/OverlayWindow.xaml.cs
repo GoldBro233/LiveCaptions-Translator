@@ -10,7 +10,6 @@ using Wpf.Ui.Controls;
 
 using LiveCaptionsTranslator.apis;
 using LiveCaptionsTranslator.Utils;
-using Button = Wpf.Ui.Controls.Button;
 using Color = System.Windows.Media.Color;
 using ColorEnum = LiveCaptionsTranslator.Utils.Color;
 
@@ -18,6 +17,8 @@ namespace LiveCaptionsTranslator;
 
 public partial class OverlayWindow : Window
 {
+    private const double BaseMinHeight = 135;
+
     private static readonly Dictionary<ColorEnum, SolidColorBrush> ColorMap = new()
     {
         [ColorEnum.White] = Brushes.White,
@@ -31,10 +32,34 @@ public partial class OverlayWindow : Window
     };
 
     private CaptionVisible onlyMode = CaptionVisible.Both;
+    private CaptionLocation switchMode = CaptionLocation.TranslationTop;
     private int lastAppliedFontSize = -1;
 
-    public CaptionVisible OnlyMode { get => onlyMode; set { onlyMode = value; ResizeForOnlyMode(); } }
-    public CaptionLocation SwitchMode { get; set; } = CaptionLocation.TranslationTop;
+    public bool IsClickThrough { get; private set; }
+    public event Action<bool>? ClickThroughChanged;
+
+    public CaptionVisible OnlyMode
+    {
+        get => onlyMode;
+        set
+        {
+            var prev = onlyMode;
+            onlyMode = value;
+            Translator.Setting.OverlayWindow.OnlyMode = value;
+            ApplyOnlyMode(prev, value, adjustHeight: IsLoaded);
+        }
+    }
+
+    public CaptionLocation SwitchMode
+    {
+        get => switchMode;
+        set
+        {
+            switchMode = value;
+            Translator.Setting.OverlayWindow.SwitchMode = value;
+            ApplySwitchMode(value);
+        }
+    }
 
     public OverlayWindow()
     {
@@ -44,14 +69,18 @@ public partial class OverlayWindow : Window
         Unloaded += (_, _) => Translator.Caption.PropertyChanged -= TranslatedChanged;
 
         var s = Translator.Setting.OverlayWindow;
+        onlyMode = s.OnlyMode;
+        switchMode = s.SwitchMode;
+
         ApplyFontBold(s.FontBold);
         ApplyFontStroke();
         OriginalCaption.Foreground = ColorMap[s.FontColor];
         UpdateTranslationColor(ColorMap[s.FontColor]);
         BorderBackground.Background = ColorMap[s.BackgroundColor];
-        BorderBackground.Opacity = s.Opacity;
         ApplyFontSize();
         ApplyBackgroundOpacity();
+        ApplyOnlyMode(CaptionVisible.Both, onlyMode, adjustHeight: false);
+        ApplySwitchMode(switchMode);
     }
 
     private void Border_MouseLeftButtonDown(object sender, MouseButtonEventArgs e)
@@ -75,15 +104,24 @@ public partial class OverlayWindow : Window
             ApplyFontSize();
     }
 
-    private void Window_MouseEnter(object sender, MouseEventArgs e) => ControlPanel.Visibility = Visibility.Visible;
-    private void Window_MouseLeave(object sender, MouseEventArgs e) => ControlPanel.Visibility = Visibility.Hidden;
+    private void Window_MouseEnter(object sender, MouseEventArgs e)
+    {
+        if (!IsClickThrough) ControlPanel.Visibility = Visibility.Visible;
+    }
+
+    private void Window_MouseLeave(object sender, MouseEventArgs e)
+    {
+        if (!IsClickThrough) ControlPanel.Visibility = Visibility.Hidden;
+    }
 
     private static int SignFromTag(object sender) => (sender as FrameworkElement)?.Tag as string == "-1" ? -1 : 1;
 
     private void FontSize_Click(object sender, RoutedEventArgs e)
     {
-        int next = Translator.Setting.OverlayWindow.FontSize + SignFromTag(sender) * StyleConsts.DELTA_FONT_SIZE;
-        if (next > StyleConsts.MIN_FONT_SIZE && next < StyleConsts.MAX_FONT_SIZE)
+        int next = Math.Clamp(
+            Translator.Setting.OverlayWindow.FontSize + SignFromTag(sender) * StyleConsts.DELTA_FONT_SIZE,
+            StyleConsts.MIN_FONT_SIZE, StyleConsts.MAX_FONT_SIZE);
+        if (next != Translator.Setting.OverlayWindow.FontSize)
         {
             Translator.Setting.OverlayWindow.FontSize = next;
             ApplyFontSize();
@@ -134,57 +172,80 @@ public partial class OverlayWindow : Window
         var next = Translator.Setting.OverlayWindow.BackgroundColor + 1;
         Translator.Setting.OverlayWindow.BackgroundColor = next > ColorEnum.Black ? ColorEnum.White : next;
         BorderBackground.Background = ColorMap[Translator.Setting.OverlayWindow.BackgroundColor];
-        BorderBackground.Opacity = Translator.Setting.OverlayWindow.Opacity;
         ApplyBackgroundOpacity();
     }
 
     private void OnlyModeButton_Click(object sender, RoutedEventArgs e)
     {
-        var (nextMode, symbol) = onlyMode switch
+        OnlyMode = onlyMode switch
         {
-            CaptionVisible.SubtitleOnly => (CaptionVisible.Both, SymbolRegular.PanelBottom20),
-            CaptionVisible.Both => (CaptionVisible.TranslationOnly, SymbolRegular.PanelTopExpand20),
-            _ => (CaptionVisible.SubtitleOnly, SymbolRegular.PanelTopContract20)
+            CaptionVisible.SubtitleOnly => CaptionVisible.Both,
+            CaptionVisible.Both => CaptionVisible.TranslationOnly,
+            _ => CaptionVisible.SubtitleOnly
         };
-        if ((sender as Button)?.Icon is SymbolIcon icon)
-            icon.Symbol = symbol;
-        OnlyMode = nextMode;
     }
 
     private void SwitchModeButton_Click(object sender, RoutedEventArgs e)
     {
-        bool subTop = SwitchMode == CaptionLocation.TranslationTop;
+        SwitchMode = SwitchMode == CaptionLocation.TranslationTop
+            ? CaptionLocation.SubtitleTop
+            : CaptionLocation.TranslationTop;
+    }
+
+    private void ClickThrough_Click(object sender, RoutedEventArgs e) => SetClickThrough(true);
+
+    public void SetClickThrough(bool enabled)
+    {
+        if (IsClickThrough == enabled) return;
+        var hwnd = new WindowInteropHelper(this).Handle;
+        if (hwnd == nint.Zero) return;
+        int exStyle = WindowsAPI.GetWindowLong(hwnd, WindowsAPI.GWL_EXSTYLE);
+        exStyle = enabled ? exStyle | WindowsAPI.WS_EX_TRANSPARENT : exStyle & ~WindowsAPI.WS_EX_TRANSPARENT;
+        WindowsAPI.SetWindowLong(hwnd, WindowsAPI.GWL_EXSTYLE, exStyle);
+        IsClickThrough = enabled;
+        ControlPanel.Visibility = enabled ? Visibility.Collapsed : Visibility.Hidden;
+        ClickThroughChanged?.Invoke(enabled);
+    }
+
+    private void ApplySwitchMode(CaptionLocation mode)
+    {
+        bool subTop = mode == CaptionLocation.SubtitleTop;
         Grid.SetRow(TranslatedCaptionCard, subTop ? 1 : 0);
         Grid.SetRow(OriginalCaptionCard, subTop ? 0 : 1);
-        SwitchMode = subTop ? CaptionLocation.SubtitleTop : CaptionLocation.TranslationTop;
     }
 
-    private void ClickThrough_Click(object sender, RoutedEventArgs e)
-    {
-        var hwnd = new WindowInteropHelper(this).Handle;
-        WindowsAPI.SetWindowLong(hwnd, WindowsAPI.GWL_EXSTYLE,
-            WindowsAPI.GetWindowLong(hwnd, WindowsAPI.GWL_EXSTYLE) | WindowsAPI.WS_EX_TRANSPARENT);
-        ControlPanel.Visibility = Visibility.Collapsed;
-    }
-
-    public void ResizeForOnlyMode()
+    private void ApplyOnlyMode(CaptionVisible prev, CaptionVisible next, bool adjustHeight)
     {
         int d = StyleConsts.DELTA_OVERLAY_HEIGHT;
-        if (onlyMode == CaptionVisible.TranslationOnly)
+        OriginalCaptionCard.Visibility = next == CaptionVisible.TranslationOnly ? Visibility.Collapsed : Visibility.Visible;
+        TranslatedCaptionCard.Visibility = next == CaptionVisible.SubtitleOnly ? Visibility.Collapsed : Visibility.Visible;
+        MinHeight = next == CaptionVisible.Both ? BaseMinHeight : Math.Max(40, BaseMinHeight - d);
+
+        if (OnlyModeButton.Icon is SymbolIcon icon)
         {
-            OriginalCaptionCard.Visibility = Visibility.Collapsed;
-            MinHeight -= d; Height -= d; Top += d;
+            icon.Symbol = next switch
+            {
+                CaptionVisible.TranslationOnly => SymbolRegular.PanelTopExpand20,
+                CaptionVisible.SubtitleOnly => SymbolRegular.PanelTopContract20,
+                _ => SymbolRegular.PanelBottom20
+            };
         }
-        else if (onlyMode == CaptionVisible.SubtitleOnly)
+
+        if (!adjustHeight || prev == next) return;
+        bool wasBoth = prev == CaptionVisible.Both;
+        bool isBoth = next == CaptionVisible.Both;
+        if (wasBoth && !isBoth)
         {
-            OriginalCaptionCard.Visibility = Visibility.Visible;
-            TranslatedCaptionCard.Visibility = Visibility.Collapsed;
+            Height = Math.Max(MinHeight, Height - d);
+            if (next == CaptionVisible.TranslationOnly) Top += d;
+        }
+        else if (!wasBoth && isBoth)
+        {
+            Height += d;
+        }
+        else if (prev == CaptionVisible.TranslationOnly && next == CaptionVisible.SubtitleOnly)
+        {
             Top -= d;
-        }
-        else
-        {
-            TranslatedCaptionCard.Visibility = Visibility.Visible;
-            Height += d; MinHeight += d;
         }
     }
 
@@ -218,4 +279,4 @@ public partial class OverlayWindow : Window
             (byte)Math.Clamp(c.G + (target - c.G) * 0.4, 0, 255),
             (byte)Math.Clamp(c.B + (target - c.B) * 0.3, 0, 255)));
     }
-}
+}

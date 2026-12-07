@@ -69,7 +69,7 @@
                     <ui:Button Style="{StaticResource CtrlBtn}" Margin="5,0,0,0" Click="Opacity_Click" Tag="1" Icon="{ui:SymbolIcon arrowAutofitUp20}" ToolTip="Background Opacity Increase" />
                     <ui:Button Style="{StaticResource CtrlBtn}" Click="Opacity_Click" Tag="-1" Icon="{ui:SymbolIcon arrowAutofitDown20}" ToolTip="Background Opacity Decrease" />
                     <ui:Button Style="{StaticResource CtrlBtn}" Click="BackgroundColorCycle_Click" Icon="{ui:SymbolIcon color16}" ToolTip="Background Color" />
-                    <ui:Button Style="{StaticResource CtrlBtn}" Margin="5,0,0,0" Click="OnlyModeButton_Click" Icon="{ui:SymbolIcon PanelBottom20}" ToolTip="Show only subtitles or translations" />
+                    <ui:Button x:Name="OnlyModeButton" Style="{StaticResource CtrlBtn}" Margin="5,0,0,0" Click="OnlyModeButton_Click" Icon="{ui:SymbolIcon PanelBottom20}" ToolTip="Show only subtitles or translations" />
                     <ui:Button Style="{StaticResource CtrlBtn}" Click="SwitchModeButton_Click" Icon="{ui:SymbolIcon ArrowSyncCircle20}" ToolTip="Switch the order of subtitles and translations" />
                     <ui:Button Style="{StaticResource CtrlBtn}" Click="ClickThrough_Click" Icon="{ui:SymbolIcon lockClosed16}" ToolTip="Click Through" />
                 </StackPanel>
