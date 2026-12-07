@@ -11,7 +11,9 @@
 		<PublishReadyToRun>false</PublishReadyToRun>
 		<PublishSingleFile>true</PublishSingleFile>
 		<SelfContained>false</SelfContained>
-		<IncludeNativeLibrariesForSelfExtract>true</IncludeNativeLibrariesForSelfExtract>
+		<!-- Required for WPF single-file self-contained apps: DirectWriteForwarder.dll is a C++/CLI mixed-mode assembly that cannot load from memory -->
+		<IncludeAllContentForSelfExtract>true</IncludeAllContentForSelfExtract>
+		<NoWarn>$(NoWarn);NETSDK1244</NoWarn>
 
 		<Title>LiveCaptions Translator</Title>
 		<Description>A real-time speech translation tool based on Windows LiveCaptions.</Description>
