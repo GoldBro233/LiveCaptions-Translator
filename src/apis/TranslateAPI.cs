@@ -157,29 +157,41 @@ public static class TranslateAPI
         }
     }
 
+    [ThreadStatic] private static ArrayBufferWriter<byte>? tlsJsonBuf;
+    [ThreadStatic] private static Utf8JsonWriter? tlsJsonWriter;
+
     internal static byte[] SerializeOpenAIRequestUtf8(TranslationRequest r, bool isResponses)
     {
-        var buf = new ArrayBufferWriter<byte>(512);
-        using (var w = new Utf8JsonWriter(buf))
+        var buf = tlsJsonBuf;
+        if (buf == null || buf.Capacity > 65536)
+            tlsJsonBuf = buf = new ArrayBufferWriter<byte>(1024);
+        else
+            buf.ResetWrittenCount();
+
+        var w = tlsJsonWriter;
+        if (w == null)
+            tlsJsonWriter = w = new Utf8JsonWriter(buf);
+        else
+            w.Reset(buf);
+
+        w.WriteStartObject();
+        w.WriteString("model"u8, r.Settings.ModelName);
+        if (isResponses)
         {
-            w.WriteStartObject();
-            w.WriteString("model"u8, r.Settings.ModelName);
-            if (isResponses)
-            {
-                w.WriteString("instructions"u8, FormatPrompt(r));
-                w.WritePropertyName("input"u8);
-                WriteMessageArray(w, r, includeSystem: false);
-                w.WriteBoolean("store"u8, false);
-            }
-            else
-            {
-                w.WritePropertyName("messages"u8);
-                WriteMessageArray(w, r, includeSystem: true);
-            }
-            w.WriteNumber("temperature"u8, r.Settings.Temperature);
-            w.WriteBoolean("stream"u8, r.Settings.Stream);
-            w.WriteEndObject();
+            w.WriteString("instructions"u8, r.Settings.FormattedPrompt);
+            w.WritePropertyName("input"u8);
+            WriteMessageArray(w, r, includeSystem: false);
+            w.WriteBoolean("store"u8, false);
         }
+        else
+        {
+            w.WritePropertyName("messages"u8);
+            WriteMessageArray(w, r, includeSystem: true);
+        }
+        w.WriteNumber("temperature"u8, r.Settings.Temperature);
+        w.WriteBoolean("stream"u8, r.Settings.Stream);
+        w.WriteEndObject();
+        w.Flush();
         return buf.WrittenSpan.ToArray();
     }
 
@@ -187,7 +199,7 @@ public static class TranslateAPI
     {
         w.WriteStartArray();
         if (includeSystem)
-            WriteMsg(w, "system"u8, FormatPrompt(r));
+            WriteMsg(w, "system"u8, r.Settings.FormattedPrompt);
         for (int i = 0; i < r.Contexts.Count; i++)
         {
             var c = r.Contexts[i];

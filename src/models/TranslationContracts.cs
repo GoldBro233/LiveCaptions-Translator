@@ -27,10 +27,19 @@ public sealed record TranslationSettingsSnapshot(
     string ApiSecret = "")
 {
     private string? cacheKeyPrefix;
+    private string? formattedPrompt;
 
     public string Parameter(string name) => Parameters.TryGetValue(name, out var value) ? value : "";
 
     internal string CacheKeyPrefix => cacheKeyPrefix ??= BuildPrefix();
+
+    internal string FormattedPrompt => formattedPrompt ??= FormatPromptCore();
+
+    private string FormatPromptCore()
+    {
+        try { return string.Format(Prompt, TargetLanguage); }
+        catch (FormatException) { return Prompt; }
+    }
 
     private string BuildPrefix()
     {
